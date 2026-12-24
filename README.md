@@ -9,7 +9,7 @@ A Python library for reading AIM XRK and XRZ files from AIM automotive data logg
 - Parse track data and telemetry channels
 - GPS coordinate conversion and lap detection
 - High-performance Cython implementation
-- Supports Python 3.10 - 3.14
+- Supports Python 3.10 - 3.15
 
 ## Installation
 
