@@ -17,6 +17,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Cython",
     # PEP 783: declares that this project ships PyEmscripten wheels.
     "Environment :: WebAssembly :: Emscripten",
@@ -25,10 +26,12 @@ classifiers = [
 dependencies = [
     "numpy>=1.26.0; python_version < '3.13'",
     "numpy>=2.1.0; python_version >= '3.13' and python_version < '3.14'",
-    "numpy>=2.4.0; python_version >= '3.14'",
+    "numpy>=2.4.0; python_version >= '3.14' and python_version < '3.15'",
+    "numpy>=2.5.2; python_version >= '3.15'",
     "cython>=3.0.0",
     "pyarrow>=18.1.0; python_version < '3.14'",
-    "pyarrow>=22.0.0; python_version >= '3.14'",
+    "pyarrow>=22.0.0; python_version >= '3.14' and python_version < '3.15'",
+    "pyarrow>=26.0.0; python_version >= '3.15'",
 ]
 
 [project.urls]
@@ -145,7 +148,7 @@ features = ["pyo3/extension-module"]
 [tool.pytest.ini_options]
 
 [tool.cibuildwheel]
-build = "cp310-* cp311-* cp312-* cp313-* cp314-*"
+build = "cp310-* cp311-* cp312-* cp313-* cp314-* cp315-*"
 skip = "*-musllinux_*"
 build-verbosity = 1
 
@@ -162,6 +165,9 @@ environment = { MACOSX_DEPLOYMENT_TARGET = "10.13" }
 # ARM64 excluded until pyarrow publishes Windows ARM64 wheels
 archs = ["AMD64"]
 before-build = "pip install numpy cython"
+# cibuildwheel 4 runs delvewheel by default, which would bundle msvcp140.dll
+# and patch __init__.py. Ship the wheel as built.
+repair-wheel-command = ""
 
 [build-system]
 requires = [
@@ -169,6 +175,7 @@ requires = [
     "cython>=3.0.0",
     "numpy>=1.26.0; python_version < '3.13'",
     "numpy>=2.1.0; python_version >= '3.13' and python_version < '3.14'",
-    "numpy>=2.4.0; python_version >= '3.14'",
+    "numpy>=2.4.0; python_version >= '3.14' and python_version < '3.15'",
+    "numpy>=2.5.2; python_version >= '3.15'",
 ]
 build-backend = "setuptools.build_meta"

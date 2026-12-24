@@ -3,7 +3,7 @@ members = ["crates/libxrk-gps", "crates/libxrk", "crates/libxrk-python", "crates
 resolver = "2"
 
 [workspace.dependencies]
-arrow = { version = "57", default-features = false }
+arrow = { version = "59.1", default-features = false }
 binrw = "0.15"
 # Float16 channel values; the same crate arrow's Float16Array is built on.
 half = { version = "2", default-features = false }

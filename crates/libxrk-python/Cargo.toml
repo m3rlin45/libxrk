@@ -10,5 +10,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 libxrk = { path = "../libxrk", features = ["arrow"] }
-pyo3 = { version = "0.26", features = ["extension-module"] }
+pyo3 = { version = "0.29", features = ["extension-module"] }
 arrow = { workspace = true, features = ["pyarrow"] }
