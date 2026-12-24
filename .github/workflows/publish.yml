@@ -53,7 +53,7 @@ jobs:
             source-tests: true
             source-lanes: 3
     env:
-      PYTHON_VERSIONS: "3.10 3.11 3.12 3.13 3.14"
+      PYTHON_VERSIONS: "3.10 3.11 3.12 3.13 3.14 3.15"
 
     steps:
     - uses: actions/checkout@v4
@@ -74,7 +74,7 @@ jobs:
 
     # The Python versions to build come from [tool.cibuildwheel] in pyproject.toml.
     - name: Build wheels (all Python versions)
-      run: uvx cibuildwheel==3.3.1 --output-dir wheelhouse
+      run: uvx cibuildwheel==4.3.5 --output-dir wheelhouse
       env:
         CIBW_BUILD_VERBOSITY: 1
         CIBW_BEFORE_BUILD: "pip install numpy cython"
@@ -121,6 +121,13 @@ jobs:
       with:
         name: wheel-${{ matrix.os }}-3.14
         path: ./wheelhouse/*-cp314-cp314-*.whl
+        if-no-files-found: error
+
+    - name: Upload wheel (Python 3.15)
+      uses: actions/upload-artifact@v4
+      with:
+        name: wheel-${{ matrix.os }}-3.15
+        path: ./wheelhouse/*-cp315-cp315-*.whl
         if-no-files-found: error
 
     # Each wheel is installed into its own venv outside the checkout and run
