@@ -1,0 +1,389 @@
+"""Deterministic XRK/XRZ inputs with independently authored logger values.
+
+Run ``uv run python -m spec.tests.synthetic_cases OUT_DIR`` to make the files
+and print a JSON-lines manifest for the same inputs used by the tests. Add
+``--src-controls`` to emit only paired controls containing the official SRC frame.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import struct
+import zlib
+from pathlib import Path
+
+from tests import gps_synth, xrk_patch
+
+OFFICIAL = Path(__file__).resolve().parents[2] / "tests/test_data/aim_official/test.xrk"
+INT32_DECODERS = (0, 3, 8, 12, 22, 24, 26, 27, 31, 32, 33, 37, 38, 39)
+
+
+def header(token: bytes, payload: bytes, version: int = 1) -> bytes:
+    token = token.ljust(4, b"\0")
+    return (
+        b"<h"
+        + struct.pack("<4siB", token, len(payload), version)
+        + b">"
+        + payload
+        + b"<"
+        + struct.pack("<4sH", token, sum(payload) & 0xFFFF)
+        + b">"
+    )
+
+
+def channel(
+    index: int,
+    name: str,
+    decoder: int,
+    width: int,
+    *,
+    unit: int = 0,
+    period_us: int = 10_000,
+    short_name: bytes = b"Test",
+    hardware_id: int = 0,
+    hardware_ref: int = 0,
+) -> bytes:
+    payload = bytearray(112)
+    struct.pack_into("<H2xHHI", payload, 0, index, hardware_id, index, hardware_ref)
+    payload[12] = unit
+    payload[16] = 1  # internal source type
+    payload[20] = decoder
+    struct.pack_into("<8s24s", payload, 24, short_name, name.encode("ascii"))
+    struct.pack_into("<IHHB", payload, 64, period_us, 0, 0, width)
+    payload[84] = 1
+    struct.pack_into("<I", payload, 88, index)
+    payload[92] = width
+    struct.pack_into("<4f", payload, 96, -0.0, 0.125, -1.25, 123.456)
+    return header(b"CHS", payload)
+
+
+def config(*definitions: bytes) -> bytes:
+    return header(b"CNF", b"".join(definitions))
+
+
+def sample(time: int, index: int, data: bytes) -> bytes:
+    return b"(S" + struct.pack("<iH", time, index) + data + b")"
+
+
+def burst(time: int, index: int, samples: tuple[bytes, ...]) -> bytes:
+    return b"(M" + struct.pack("<iHH", time, index, len(samples)) + b"".join(samples) + b")"
+
+
+def group(index: int, *members: int) -> bytes:
+    return header(b"GRP", struct.pack(f"<{len(members) + 2}H", index, len(members), *members))
+
+
+def group_sample(time: int, index: int, data: bytes) -> bytes:
+    return b"(G" + struct.pack("<iH", time, index) + data + b")"
+
+
+def lap(num: int, duration: int, end: int, *, version: int = 1, segment: int = 0) -> bytes:
+    payload = bytes([0, segment]) + struct.pack("<HI8xI", num, duration, end)
+    if version == 2:
+        # The legacy offset deliberately encodes a different value.
+        payload = payload[:16] + struct.pack("<I8xI", duration - 3, end)
+    return header(b"LAP", payload, version)
+
+
+def expansion(field: int, variant: int, t: int, *values: float) -> bytes:
+    material = struct.pack(f"<{len(values)}e", *values)
+    if variant == 3:
+        return b"(c\x01" + struct.pack("<H", field) + b"\x84\x02" + material + b")"
+    subtype = 6 if variant == 1 else 8
+    return b"(c\x00" + struct.pack("<HBBi", field, 0x84, subtype, t) + material + b")"
+
+
+def decoder_inputs(unit: int) -> bytes:
+    i32 = [struct.pack("<i", x) for x in (-(2**31), -(2**24 + 1), -1, 0, 2**24 + 1, 2**31 - 1)]
+    i16 = [struct.pack("<h", x) for x in (-32768, -1001, -1, 0, 1001, 32767)]
+    u16 = [struct.pack("<H", x) for x in (0, 1, 127, 255, 32768, 65535)]
+    gear = [struct.pack("<H", x) for x in (0, 48, 49, 54, 55, 78, 82, 256, 65535)]
+    f16 = [struct.pack("<H", x) for x in (0, 0x8000, 1, 0x8001, 0x7BFF, 0x7C00, 0xFC00, 0xFD01)]
+    f32 = [
+        struct.pack("<I", x)
+        for x in (
+            0,
+            0x80000000,
+            1,
+            0x80000001,
+            0x7F7FFFFF,
+            0x7F800000,
+            0xFF800000,
+            0xFF800001,
+        )
+    ]
+    vectors = [(d, i32) for d in INT32_DECODERS]
+    vectors += [(1, u16), (4, i16), (6, f32), (11, i16), (13, [b"\0", b"\x80", b"\xff"])]
+    vectors += [(15, gear), (20, f16)]
+    definitions, samples = [], []
+    for index, (decoder, values) in enumerate(vectors):
+        # Nonzero padding catches accidental full-slot decoding.
+        padding = b"\xa5\x5a" if index % 2 else b""
+        definitions.append(
+            channel(index, f"Decoder {decoder}", decoder, len(values[0]) + len(padding), unit=unit)
+        )
+        samples.extend(sample(1000 + i * 10, index, raw + padding) for i, raw in enumerate(values))
+    return config(*definitions) + b"".join(samples)
+
+
+def fp16_inputs() -> bytes:
+    # Both channels get every sign/exponent/mantissa, including all NaN encodings.
+    definitions = config(channel(0, "Half bits", 20, 2), channel(1, "Half mV", 20, 2, unit=149))
+    return definitions + b"".join(
+        sample(10 * i, index, struct.pack("<H", i)) for i in range(65536) for index in (0, 1)
+    )
+
+
+def manual_gear() -> bytes:
+    definitions = config(
+        channel(0, "Calculated_Gear", 6, 8, unit=149),
+        channel(1, "PreCalcGear", 20, 8, unit=149),
+    )
+    # The manual gear bits select 3/7/0 regardless of the CHS decoder.
+    gears = (0x3F830000, 0x40070000, 0x400B0000)
+    return definitions + b"".join(
+        sample(1000 + 10 * i, index, struct.pack("<Q", raw))
+        for i, raw in enumerate(gears)
+        for index in (0, 1)
+    )
+
+
+def mixed_streams() -> bytes:
+    def signed(*values: int) -> tuple[bytes, ...]:
+        return tuple(struct.pack("<h", value) for value in values)
+
+    return b"".join(
+        (
+            config(channel(0, "Mixed", 4, 2), channel(1, "Group only", 13, 1), group(1, 1, 99, 0)),
+            sample(1020, 0, signed(11)[0]),
+            group_sample(1000, 1, b"\x15" + signed(21)[0]),
+            burst(1010, 0, signed(31, 32, 33)),
+            burst(1030, 0, signed(91, 34, 35)),  # overlapping first sample
+            sample(1020, 0, signed(92)[0]),  # duplicate S, different value
+            sample(1019, 0, signed(93)[0]),  # backwards S, same source
+            expansion(4, 1, 1040, 1.0),  # float bit pattern through the i16 codec
+            group_sample(1000, 1, b"\x63" + signed(94)[0]),  # duplicate G
+            group_sample(1050, 1, b"\x16" + signed(22)[0]),
+            sample(1060, 0, signed(12)[0]),
+        )
+    )
+
+
+def restart() -> bytes:
+    return b"".join(
+        (
+            config(channel(0, "Before", 4, 2)),
+            sample(1100, 0, struct.pack("<h", 1)),
+            sample(1110, 0, struct.pack("<h", 2)),
+            config(channel(0, "After", 4, 2)),
+            sample(1090, 0, struct.pack("<h", 3)),
+            sample(1100, 0, struct.pack("<h", 4)),
+        )
+    )
+
+
+def separate_streams() -> bytes:
+    return b"".join(
+        (
+            config(
+                channel(0, "Single", 4, 2),
+                channel(1, "Grouped", 13, 1),
+                channel(2, "Multi", 4, 2, period_us=10_500),
+                group(1, 99, 1),
+            ),
+            sample(1020, 0, struct.pack("<h", -1)),
+            group_sample(1000, 1, b"\x15"),
+            burst(1010, 2, (b"\x1f\0", b"\x20\0", b"\x21\0")),
+            burst(1030, 2, (b"\x63\0", b"\x22\0", b"\x23\0")),
+            sample(1020, 0, struct.pack("<h", -99)),
+            sample(1040, 0, struct.pack("<h", -2)),
+            group_sample(1040, 1, b"\x16"),
+        )
+    )
+
+
+def name_collision() -> bytes:
+    return (
+        config(
+            channel(0, "Empty first", 4, 2),
+            channel(1, "Sensor", 4, 2),
+            channel(2, "Sensor", 4, 2),
+            channel(3, "Sensor dup 2", 4, 2),
+            channel(4, "Empty first", 4, 2),
+        )
+        + sample(1000, 1, b"\x01\0")
+        + sample(1000, 2, b"\x02\0")
+        + sample(1000, 3, b"\x03\0")
+        + sample(1000, 4, b"\x04\0")
+    )
+
+
+def expansion_cases() -> bytes:
+    return b"".join(
+        (
+            config(
+                channel(0, "Pot", 20, 2, period_us=2000, hardware_id=1, hardware_ref=2),
+                channel(1, "Accel", 20, 2, hardware_id=1, hardware_ref=2),
+                channel(2, "Legacy", 20, 2),
+            ),
+            expansion(0x104, 3, 0, 99),  # V3 before its first anchor
+            expansion(0x100, 2, 1000, 1, 2),
+            expansion(0x104, 3, 0, 3),  # prior base anchor
+            expansion(0x104, 2, 1007, 4, 5),
+            expansion(0x104, 3, 0, 6),  # prior plus4 anchor
+            expansion(0x101, 2, 1010, 7, 8),  # orphan V2 accelerometer
+            expansion(0x100, 2, 1011, 9, 10),  # 11ms cycle
+            expansion(20, 1, 1011, 11),
+        )
+    )
+
+
+def gps_week() -> bytes:
+    gnfi = gps_synth.gnfi_records((1000, 1100))
+    return b"".join(
+        (
+            config(channel(0, "GPS_InlineAcc", 4, 2), channel(1, "GPS_Speed", 4, 2)),
+            sample(1000, 0, struct.pack("<h", 23)),
+            sample(1000, 1, struct.pack("<h", 45)),
+            header(b"GNFI", gnfi[:32]),
+            header(b"GPS", gps_synth.gps_record(1000, week=2200, itow=604_799_900)),
+            header(b"GPS1", gps_synth.gps_record(1100, week=2201, itow=0, fix=0)),
+            header(b"GNFI", gnfi[32:]),
+            header(b"GPS", gps_synth.gps_record(1200, week=2201, itow=100, vel_cms=(0, 500, 0))),
+            header(b"GPS", gps_synth.gps_record(1300, week=2201, itow=100, vel_cms=(0, 700, 0))),
+            sample(1500, 0, struct.pack("<h", 67)),
+        )
+    )
+
+
+def voltage_from_official() -> bytes:
+    raw = bytearray(OFFICIAL.read_bytes())
+    chs = xrk_patch.chs_frames(raw)["External Voltage"]
+    index = struct.unpack_from("<H", raw, chs["pstart"])[0]
+    offsets = xrk_patch.s_message_offsets(raw, index, 2)
+    values = (0x0000, 0x8000, 0x0001, 0x8001, 0x7BFF, 0x7C00, 0xFC00, 0xFD01, 0x7180)
+    assert len(offsets) >= len(values), "official voltage samples missing"
+    for offset, value in zip(offsets, values):
+        struct.pack_into("<H", raw, offset + 8, value)
+    return bytes(raw)
+
+
+def inputs() -> dict[str, bytes]:
+    base = config(channel(0, "Measured", 4, 2))
+    begin = sample(1000, 0, b"\x01\x00")
+    end = sample(1110, 0, b"\x02\x00")
+    good = base + begin + end
+    bad_checksum = bytearray(header(b"RCR", b"Wrong checksum\0"))
+    bad_checksum[-3] ^= 1
+    overlaps = mixed_streams()
+    zlib_default = zlib.compress(good)
+    return {
+        "decoders.xrk": decoder_inputs(0),
+        "decoders-volts.xrk": decoder_inputs(149),
+        "fp16-all-bits.xrk": fp16_inputs(),
+        "manual-gear.xrk": manual_gear(),
+        "interleaved-streams.xrk": overlaps,
+        "interleaved-streams.xrz": zlib.compress(overlaps),
+        "separate-streams.xrk": separate_streams(),
+        "padded-burst.xrk": config(channel(0, "Padded burst", 4, 4))
+        + burst(1000, 0, (b"\x01\0\x63\0", b"\x02\0\x62\0", b"\x03\0\x61\0")),
+        "mixed-conflict.xrk": base + begin + burst(1000, 0, (b"\x03\0", b"\x04\0")) + end,
+        "name-collision.xrk": name_collision(),
+        "config-restart.xrk": restart(),
+        "expansion.xrk": expansion_cases(),
+        "gps-week.xrk": gps_week(),
+        "laps.xrk": base
+        + begin
+        + lap(12, 200, 1100)
+        + lap(12, 201, 1101)
+        + lap(13, 125, 1225, segment=1)
+        + lap(14, 250, 1600, version=2)
+        + end,
+        "lap-gap.xrk": base + begin + lap(12, 200, 1100) + lap(15, 250, 1600) + end,
+        "zero-period.xrk": config(channel(0, "No rate", 4, 2, period_us=999))
+        + burst(900, 0, (b"\x03\x00", b"\x04\x00"))
+        + begin
+        + end,
+        "bad-checksum.xrk": base + begin + bytes(bad_checksum) + end,
+        "short-tail.xrk": good + sample(1200, 0, b"\x03\x00")[:-1],
+        "compressed.xrk": good,
+        "compressed-01.xrz": zlib.compress(good, level=0),
+        "compressed-5e.xrz": zlib.compress(good, level=2),
+        "compressed-9c.xrz": zlib_default,
+        "compressed-da.xrz": zlib.compress(good, level=9),
+        "compressed-short.xrz": zlib_default[:-3],
+        "compressed-bad-adler.xrz": zlib_default[:-1] + bytes([zlib_default[-1] ^ 1]),
+        "official-voltage.xrk": voltage_from_official(),
+        "metadata-encoding.xrk": base
+        + begin
+        + header(b"RCR", "山田".encode("utf8") + b"\0")
+        + header(b"VEH", b"Caf\xe9\0")
+        + header(b"VTY", b"Control\0")
+        + end,
+        "other-decoders.xrk": config(
+            channel(0, "Measured", 4, 2),
+            channel(1, "AiM Exp CAN", 42, 38),
+            channel(2, "GPS Status", 43, 4),
+        )
+        + begin
+        + sample(1010, 1, bytes(range(38)))
+        + sample(1020, 2, b"\x01\x02\x03\x04")
+        + end,
+    }
+
+
+def src_controls() -> dict[str, bytes]:
+    """Insert the official logger source frame after the first configuration only."""
+    source = OFFICIAL.read_bytes()[5192:5340]
+    assert source == header(b"SRC", source[12:-8])
+    controls = {}
+    for name, raw in inputs().items():
+        if not name.endswith(".xrk") or name == "official-voltage.xrk":
+            continue
+        start = raw.index(b"<hCNF")
+        size = struct.unpack_from("<I", raw, start + 6)[0]
+        end = start + 12 + size + 8
+        controls[name] = raw[:end] + source + raw[end:]
+
+    controls["interleaved-streams.xrz"] = zlib.compress(controls["interleaved-streams.xrk"])
+    payload = controls["compressed.xrk"]
+    for suffix, level in (("01", 0), ("5e", 2), ("9c", 6), ("da", 9)):
+        controls[f"compressed-{suffix}.xrz"] = zlib.compress(payload, level)
+    default = controls["compressed-9c.xrz"]
+    controls["compressed-short.xrz"] = default[:-3]
+    controls["compressed-bad-adler.xrz"] = default[:-1] + bytes([default[-1] ^ 1])
+    return controls
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output_dir", type=Path)
+    parser.add_argument("--src-controls", action="store_true", help="emit only SRC controls")
+    args = parser.parse_args()
+    output = args.output_dir.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    cases = src_controls() if args.src_controls else inputs()
+    for name, raw in cases.items():
+        filename = Path(name)
+        case_id = f"syn-{filename.stem}-{filename.suffix[1:]}"
+        if args.src_controls:
+            case_id = "src-" + case_id
+            filename = Path(case_id + filename.suffix)
+        path = output / filename
+        path.write_bytes(raw)
+        print(
+            json.dumps(
+                {
+                    "id": case_id,
+                    "path": str(path),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "size": len(raw),
+                }
+            )
+        )
+
+
+if __name__ == "__main__":
+    main()
