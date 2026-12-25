@@ -4,6 +4,8 @@ Tools to compare libxrk lap times against the official AIM MatLabXRK DLL.
 
 **Note:** The DLL is proprietary AIM software and is NOT included in this repository.
 
+See the [four-way audit](AUDIT.md) for whole-corpus and synthetic tests against the Cython, Rust and Construct readers.
+
 ## Quick Start
 
 ### 1. Install Wine (if not already installed)
@@ -85,6 +87,55 @@ original:
 The spec tests do this for every DLL call (`_run_dll_script` in
 `spec/tests/conftest.py`). The comparison scripts in this directory pass the
 path they are given straight to Wine.
+
+## Selecting the 2026 DLL
+
+Follow the [four-way audit](AUDIT.md) for both builds. Keep the 64-bit
+2026 distribution and its dependencies together outside the checkout.
+Select the vendor library with `--dll`. The default remains the 2018 DLL.
+Use `audit_pairs` for comparisons of manifest exports. The older
+`exhaustive_comparison.py` command assumes legacy GPS units.
+
+## Corpus Extraction
+
+Use `extract_manifest.py` to capture the DLL's whole-session output. Each
+manifest line is a JSON object with a unique `id`, an absolute XRK or XRZ
+`path` and a lowercase hex `sha256`. The runner verifies the copied input before
+opening it under its original extension in an ASCII scratch directory.
+
+```bash
+out=$(mktemp -d)
+uv run --no-project python tests/reference_dll/extract_manifest.py \
+  manifest.jsonl "$out" --per-lap --xrz-fallback
+```
+
+Use `--wine`, `--python` and `--dll` to point to existing setup files, and
+`--workers` to process multiple inputs concurrently. The output directory
+should be dedicated to this run. `--resume` reuses successful outputs that
+match the manifest hash, extension, extractor fingerprint and requested
+options. The process exits nonzero if any input lacks a complete extract.
+
+- `<id>.bin` uses the existing XDLL v1 format. Read it with
+  `exhaustive_comparison.read_dll_binary`. It contains the DLL's float64
+  timestamps and sample values for every regular, derived GPS and raw GPS
+  channel, followed by laps and the five textual session fields. In the
+  2018 DLL build, whole-session derived GPS timestamps are in milliseconds.
+  Regular and raw GPS timestamps and lap start and duration are in seconds.
+- `<id>.json` contains the DLL build date and time, raw session `struct tm`,
+  query totals, null strings, return codes and extraction status.
+  `partial` marks a completed binary with failed queries. Refer to the
+  corresponding API and indexes in `errors` before comparing those entries.
+  `rejected`, `timeout` and `error` have no binary.
+- `<id>.laps.bin`, enabled by `--per-lap`, stores time and value arrays
+  returned directly from the DLL's per-lap API. Each
+  `groups[group].lap_channels[channel_index][lap_index]` entry in the JSON
+  gives the sample count and byte offset. At that offset are the little-endian
+  float64 times in seconds followed by the same number of little-endian
+  float64 values.
+- `--xrz-fallback` retries a failed native XRZ extraction with its zlib payload
+  as a separate XRK. The JSON marks this as `decompressed_xrz` and retains the
+  native attempt. If the manifest includes `payload`, the runner also verifies
+  the decompressed SHA-256 before opening the fallback.
 
 ## Files
 
