@@ -1060,9 +1060,6 @@ class TestExhaustiveChannelTimecodes:
         # repeated CHS names, GPS names reserved when the file has GPS data).
         reserved = GPS_CHANNEL_NAMES if result.gps_payloads else ()
         index_by_name = {name: idx for idx, name in result.channel_display_names(reserved).items()}
-        # V2/V3 (c) expansion samples are not in the spec's streams (see
-        # _samples); TestIssue68SpecVsBackends compares those channels' times.
-        expansion = set(result.expansion_channel_map.values())
         checked = 0
         errors = []
 
@@ -1071,8 +1068,6 @@ class TestExhaustiveChannelTimecodes:
             if idx is None:
                 # Synthesized by the GPS pipeline, not a CHS channel.
                 assert name in GPS_CHANNEL_NAMES, f"{name!r} is not a CHS or GPS channel"
-                continue
-            if idx in expansion:
                 continue
             spec = spec_timecodes.get(idx)
             if spec is None:
@@ -1649,9 +1644,8 @@ class TestIssue68CVariants:
       1. V1, V2, and V3 all appear in the parsed stream.
       2. expansion_channel_map resolves to the correct CHS channels for the
          4 shock pots and 3 accelerometer channels.
-      3. Decoded V2[0] fp16 samples for a shock pot match the AIM DLL's
-         ground-truth values exactly (V2[1] is covered in the Cython-backend
-         tests where the full sample array is produced).
+      3. V3 messages carry no timecode of their own.
+    Their samples are checked against AiM in test_c_resolution.py.
     """
 
     SHOCK_NAMES = {"LR_Shock_Pot", "RR_Shock_Pot", "LF_Shock_Pot", "RF_Shock_Pot"}
@@ -1701,282 +1695,58 @@ class TestIssue68CVariants:
             elif name in self.ACCEL_NAMES:
                 assert len(cfs) == 1, f"{name}: accel should have 1 ch_field, got {cfs}"
 
-    def test_v3_timecodes_synthesized(self, issue68_parsed):
-        """V3 messages should have synthesized (non-negative) timecodes after
-        _resolve_c_variants. A negative tc means inheritance failed."""
-        v3_msgs = [
-            m
-            for m in issue68_parsed.data_messages()
-            if m.msg_type == "c" and m.parsed.get("variant") == "V3"
-        ]
-        assert v3_msgs, "issue68 fixture must contain V3 messages"
-        negative_tcs = sum(1 for m in v3_msgs if m.parsed["timecode"] < 0)
-        # A handful of V3 messages at the very start may precede the first V2
-        # on their channel and can't synthesize a tc. The fraction must stay
-        # tiny (hard cap at 1% of all V3 messages).
-        assert (
-            negative_tcs < len(v3_msgs) / 100
-        ), f"Too many V3 messages with unresolved tc: {negative_tcs}/{len(v3_msgs)}"
-
     def test_lr_shock_pot_samples_match_dll(self, issue68_parsed):
-        """Decode every V1/V2/V3 message for LR_Shock_Pot, apply the
-        variant-specific tc placement rules from spec/docs/unknown_regions.md,
-        and assert at least 99% of produced (tc, value) samples match the
-        AIM DLL's full sample array exactly.
+        """LR_Shock_Pot's (session ms, value) arrays equal the AIM DLL's exactly.
 
-        This is the authoritative spec correctness check for issue #68.
-        We require ≥99% (not 100%) because the AIM DLL applies a
-        proprietary sub-millisecond time adjustment at cycle boundaries
-        that we cannot replicate without its internal clock model; in
-        practice we hit ≥99.9% on this fixture.
+        The spec's stream (channel_timecodes() / channel_values(), V1, V2
+        and V3 messages through one accumulator, issue #196) against every
+        sample the DLL returns, its times rounded to whole ms. The DLL may
+        name the channel "LR Shock Pot"; _dll_channel_samples accepts that.
+        test_c_resolution.TestAgainstDll checks all 7 expansion streams.
         """
-        import numpy as np
-        import pytest
-
         from spec.tests.conftest import ISSUE68_XRZ, _dll_available, _dll_channel_samples
 
-        # Pull full DLL LR_Shock_Pot samples (only if Wine/DLL available).
         if not _dll_available():
             pytest.skip("AIM DLL or Wine not available")
         dll = _dll_channel_samples(ISSUE68_XRZ, "LR_Shock_Pot")
-        dll_map = {int(round(t)): v for t, v in zip(dll["t_ms"], dll["v"])}
+        dll_times = np.rint(np.asarray(dll["t_ms"], dtype="<f8")).astype("<i8")
+        dll_values = np.asarray(dll["v"], dtype="<f8")
 
-        lr_idx = next(
-            (i for i, ch in issue68_parsed.channels.items() if ch.name == "LR_Shock_Pot"), None
-        )
-        assert lr_idx is not None
-        lr_cfs = sorted(cf for cf, i in issue68_parsed.expansion_channel_map.items() if i == lr_idx)
-        base_cf, plus4_cf = lr_cfs
+        index = next(i for i, ch in issue68_parsed.channels.items() if ch.name == "LR_Shock_Pot")
+        times = issue68_parsed.channel_timecodes()[index]
+        values = issue68_parsed.channel_values()[index].astype("<f8")
+        assert len(times) == len(dll_times) == 213385
+        assert np.array_equal(times, dll_times), "times differ from the AIM DLL"
+        assert np.array_equal(values, dll_values), "values differ from the AIM DLL"
 
-        # Per-variant sample emission per spec/docs/unknown_regions.md.
-        samples = {}
-        for m in issue68_parsed.data_messages():
-            if m.msg_type != "c":
-                continue
-            p = m.parsed
-            cf = p["channel_field"]
-            if cf not in lr_cfs:
-                continue
-            variant = p.get("variant")
-            data = p["data"]
-            if variant == "V2":
-                tc = p["timecode"]
-                v0 = float(np.frombuffer(data[0:2], dtype=np.float16)[0])
-                v1 = float(np.frombuffer(data[2:4], dtype=np.float16)[0])
-                if cf == base_cf:
-                    samples[tc] = v0
-                    samples[tc - 4] = v1
-                else:
-                    samples[tc - 2] = v0
-                    samples[tc - 4] = v1
-            elif variant == "V3":
-                tc = p["timecode"]
-                if tc < 0:
-                    continue
-                v = float(np.frombuffer(data[:2], dtype=np.float16)[0])
-                samples[tc] = v
-
-        # Derive the session time offset from the first V2(base) message,
-        # whose V2[0] corresponds to DLL sample at logger_tc - offset.
-        first_v2_base = next(
-            m
+    def test_v3_has_no_timecode(self, issue68_parsed):
+        """A V3 has no timecode on the wire; its samples take their group's V2's."""
+        v3_timecodes = {
+            m.parsed["timecode"]
             for m in issue68_parsed.data_messages()
-            if m.msg_type == "c"
-            and m.parsed.get("variant") == "V2"
-            and m.parsed["channel_field"] == base_cf
-        )
-        v0 = float(np.frombuffer(first_v2_base.parsed["data"][0:2], dtype=np.float16)[0])
-        # Smallest DLL ts whose value matches v0 is the one our offset refers to.
-        matching_ts = sorted(ts for ts, v in dll_map.items() if abs(v - v0) < 1e-3)
-        assert matching_ts, "first V2(base) value not found in DLL LR samples"
-        offset = first_v2_base.parsed["timecode"] - matching_ts[0]
-
-        exact = sum(
-            1
-            for tc, v in samples.items()
-            if (tc - offset) in dll_map and abs(dll_map[tc - offset] - v) < 1e-3
-        )
-        match_pct = exact / len(samples)
-        assert match_pct >= 0.99, (
-            f"Spec LR_Shock_Pot sample exact match only {match_pct*100:.2f}% "
-            f"({exact}/{len(samples)}), expected ≥99%"
-        )
-        # Sample count also within 1% of DLL
-        count_ratio = abs(len(samples) - len(dll_map)) / len(dll_map)
-        assert count_ratio < 0.01, (
-            f"Spec sample count {len(samples)} differs from DLL {len(dll_map)} by "
-            f"{count_ratio*100:.2f}% (>1% threshold)"
-        )
-
-
-def _decode_c_variant_samples(parsed, ch_idx):
-    """Decode V1/V2/V3 (c)-message samples for one channel using the
-    canonical rules from spec/docs/unknown_regions.md, with the priority
-    resolution Cython and Rust both apply (V2(base)/V1 = 3 > V3 = 2 > V2(+4) = 1).
-
-    The split of each payload into the channel's own samples, their order
-    and the paired channels' slots come from the spec (expansion_samples,
-    expansion_sample_slots); values are decoded with the channel's codec.
-
-    Returns {logger_tc: value}. Orphan channels (accels, no pair partner)
-    keep this helper's own placement, a constant shift from the backends':
-    their samples, in time order, 2 ms apart ending at tc, at priority 3
-    (for 2-byte samples V2[0]@tc, V2[1]@tc-2).
-    """
-    from spec.xrk_format import channel_sample_codec, expansion_sample_slots, expansion_samples
-
-    pair_fields = {}
-    for cf, idx in parsed.expansion_channel_map.items():
-        partner = cf ^ 0x4
-        if partner in parsed.expansion_channel_map and parsed.expansion_channel_map[partner] == idx:
-            pair_fields[idx] = (min(cf, partner), max(cf, partner))
-
-    pair = pair_fields.get(ch_idx)
-    base_cf, plus4_cf = pair if pair else (None, None)
-    width = parsed.channel_sizes[ch_idx]
-    codec = channel_sample_codec(parsed.channels[ch_idx])
-
-    samples = {}  # tc -> (value, priority)
-
-    def put(tc, raw, prio):
-        existing = samples.get(tc)
-        if existing is None or prio > existing[1]:
-            samples[tc] = (codec.parse(raw), prio)
-
-    for m in parsed.data_messages():
-        if m.msg_type != "c" or m.parsed.get("channel_index") != ch_idx:
-            continue
-        p = m.parsed
-        variant = p.get("variant")
-        cf = p["channel_field"]
-        data = p["data"]
-        tc = p["timecode"]
-        if variant == "V1":
-            put(tc, data[:width], 3)
-            continue
-        if variant == "V3" and tc < 0:
-            continue
-        raws = expansion_samples(variant, data, width)
-        if variant == "V2" and base_cf is None:
-            # Orphan: this helper's placement (see the docstring).
-            offsets, prio = [-2 * (len(raws) - 1 - j) for j in range(len(raws))], 3
-        else:
-            offsets, prio = expansion_sample_slots(variant, cf == base_cf, width)
-        for offset, raw in zip(offsets, raws):
-            put(tc + offset, raw, prio)
-
-    return {tc: v for tc, (v, _) in samples.items()}
-
-
-class TestIssue68SpecVsBackends:
-    """Authoritative spec-vs-backend cross-check on the issue68 fixture.
-
-    The spec is the reference wire-format parser. Cython and Rust backends
-    are required to produce output identical to the spec's canonical
-    decode of V1/V2/V3 (c)-message samples — byte-for-byte, every sample.
-    """
-
-    def _decode_spec_channel(self, parsed, ch_idx, expansion_ch_indices, arrays_cache):
-        """Produce the spec's canonical samples for one channel.
-
-        Returns ({tc: value}, 'tc') for expansion (V2/V3) channels whose
-        tcs are absolute logger-clock values; or ({index: value}, 'pos')
-        for ordinary V1/S/M/G channels where the existing builder emits
-        samples in file order without absolute tc info.
-        """
-        if ch_idx in expansion_ch_indices:
-            return _decode_c_variant_samples(parsed, ch_idx), "tc"
-        exhaustive = TestExhaustiveChannelValues()
-        raw = arrays_cache.get(ch_idx, [])
-        if not raw:
-            return None, None
-        values = exhaustive._decode_channel_array(raw, parsed.channels[ch_idx])
-        if values is None:
-            return None, None
-        return values, "pos"
-
-    def _compare_all_channels(self, parsed, backend_log):
-        """Assert every channel present in both spec and backend decodes
-        identically — same count and same values. Expansion channels
-        also check timecode alignment."""
-        expansion_ch_indices = set(parsed.expansion_channel_map.values())
-        arrays_cache = TestExhaustiveChannelValues()._build_channel_arrays(parsed)
-        # CHS names are not always unique — on issue68, RotaryLeft_led,
-        # RotaryMiddle_led and RotaryRight_led each have 3 CHS entries.
-        # Both backends expose every entry, disambiguated per the AIM DLL
-        # "<name> dup <k>" convention; the spec's channel_display_names()
-        # defines the same mapping, so display names identify CHS indices
-        # uniquely — duplicate-named channels are compared like any other.
-        spec_index_by_display_name = {
-            name: idx for idx, name in parsed.channel_display_names().items()
+            if m.msg_type == "c" and m.parsed.get("variant") == "V3"
         }
+        assert v3_timecodes == {-1}
 
-        errors = []
-        checked = 0
 
-        for name in backend_log.channels:
-            ch_idx = spec_index_by_display_name.get(name)
-            if ch_idx is None:
-                # GPS-derived channels are synthesized by the backend
-                # outside CHS; they have no spec equivalent here.
-                continue
-            spec, kind = self._decode_spec_channel(
-                parsed, ch_idx, expansion_ch_indices, arrays_cache
-            )
-            if spec is None:
-                continue
-            backend_v = backend_log.channels[name].column(name).to_numpy()
+class TestExpansionSpecVsBackends:
+    """Spec-vs-backend cross-check on the two fixtures with V2/V3 (c) messages.
 
-            if kind == "tc":
-                backend_tc = backend_log.channels[name].column("timecodes").to_numpy()
-                if len(backend_tc) == 0 or not spec:
-                    errors.append(
-                        f"{name}: empty one side (spec={len(spec)}, backend={len(backend_tc)})"
-                    )
-                    continue
-                offset = min(spec) - int(backend_tc[0])
-                spec_session = {tc - offset: v for tc, v in spec.items()}
-                if len(spec_session) != len(backend_v):
-                    errors.append(
-                        f"{name}: count spec={len(spec_session)} backend={len(backend_v)}"
-                    )
-                    continue
-                backend_map = dict(zip(backend_tc.tolist(), backend_v.tolist()))
-                diffs = sum(
-                    1
-                    for tc, v in spec_session.items()
-                    if tc not in backend_map or abs(backend_map[tc] - v) > 1e-9
-                )
-                if diffs:
-                    errors.append(f"{name}: {diffs} expansion samples differ")
-            else:
-                # Ordinary channel: spec gives values in file order.
-                if len(spec) != len(backend_v):
-                    errors.append(f"{name}: count spec={len(spec)} backend={len(backend_v)}")
-                    continue
-                # The spec's values carry the channel's value type: the
-                # backend column must have it too, with identical values.
-                if spec.dtype != backend_v.dtype:
-                    errors.append(f"{name}: type spec={spec.dtype} backend={backend_v.dtype}")
-                    continue
-                diffs = len(_differing(spec, backend_v))
-                if diffs:
-                    errors.append(f"{name}: {diffs} values differ")
-            checked += 1
+    Every channel either backend exposes on issue68 and issue84, expansion
+    V2/V3 channels and ordinary V1/S/M/G ones alike, must have the spec's
+    values (channel_values(), same type, bit for bit) under the same name;
+    TestExhaustiveChannelTimecodes checks their timecodes. Expansion
+    channels need no special path: the spec places their samples in its
+    streams like any other (_expansion_message).
+    """
 
-        assert checked > 20, f"Only {checked} channels compared — fixture wiring broken?"
-        assert (
-            not errors
-        ), f"Spec ↔ backend mismatches ({checked} channels compared):\n" + "\n".join(errors)
-
-    def test_spec_matches_cython_exactly(self, issue68_parsed, issue68_cython):
-        """Every channel the Cython backend exposes on issue68 — expansion
-        V2/V3 AND ordinary V1/S/M/G alike — must match the spec's
-        canonical decode byte-for-byte.
-        """
-        self._compare_all_channels(issue68_parsed, issue68_cython)
-
-    def test_spec_matches_rust_exactly(self, issue68_parsed, issue68_rust):
-        """Every channel the Rust backend exposes on issue68 must match
-        the spec's canonical decode byte-for-byte."""
-        self._compare_all_channels(issue68_parsed, issue68_rust)
+    @pytest.mark.parametrize("name", ["issue68", "issue84"])
+    def test_every_value(self, name, backend, request):
+        parsed = request.getfixturevalue(f"{name}_parsed")
+        log = request.getfixturevalue(f"{name}_backend")
+        checked, errors = TestExhaustiveChannelValues()._compare_all_values(parsed, log)
+        assert checked > 20, f"Only {checked} channels compared"
+        assert not errors, "Value mismatches:\n" + "\n".join(errors)
+        names = _backend_channel_names(parsed)
+        expansion = {names[i] for i in parsed.expansion_channel_map.values()}
+        assert len(expansion) == 7 and expansion <= set(log.channels), expansion

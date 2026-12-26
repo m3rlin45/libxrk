@@ -415,9 +415,23 @@ def _dll_extract_gps(xrk_path):
 def _dll_channel_samples(xrk_path, channel_name):
     """Every sample of one channel from the AIM DLL.
 
+    A channel the DLL spells with spaces for underscores, or with
+    " (not logged)" appended (the 2026 build), is found under the libxrk
+    name too, if the alias is unique.
+
     Returns {"t_ms": [...], "v": [...]} with times in milliseconds.
     """
     return _run_dll_script("wine_all_samples.py", xrk_path, channel_name, _dll_arg())
+
+
+def _dll_all_channel_samples(xrk_path):
+    """Every sample of every channel from the AIM DLL, for small hand-built files.
+
+    Returns {name: {"t_ms": [...], "v": [...]}}, times in milliseconds, keyed
+    by libxrk's spelling: the 2026 build's " (not logged)" suffix removed.
+    """
+    data = _run_dll_script("wine_all_channels.py", xrk_path, _dll_arg())
+    return {name.removesuffix(" (not logged)"): samples for name, samples in data.items()}
 
 
 @pytest.fixture(scope="session")

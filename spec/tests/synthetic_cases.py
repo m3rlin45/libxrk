@@ -350,20 +350,21 @@ SAMPLE_SIZE_ORPHANS = (
 SAMPLE_SIZE_PAIRS = (
     (8, "P8", 13, 1),  # uint8
     (9, "P16", 4, 2),  # int16
-    (10, "P32", 0, 4),  # int32: its V3s carry no sample
+    (10, "P32", 0, 4),  # int32: a group with a V3 (6 bytes) has no sample
 )
 
 
 def expansion_sample_sizes() -> bytes:
     """V2/V3 messages on channels whose samples are 1, 2 or 4 bytes.
 
-    A V2/V3 payload holds samples of its channel's own size, decoded with
-    the channel's decoder (spec.xrk_format.expansion_samples). Each orphan
+    A V2/V3 sample group holds samples of its channel's own size, decoded
+    with the channel's decoder (spec.xrk_format.expansion_group_samples). Each orphan
     channel (10 ms, +4-side field) gets two V2s, payloads 11 12 13 14 and
     21 22 23 24 (hex), 40 ms apart from 1500 + 100 * k. Each pair (2 ms)
     gets, from 1000 + 100 * k: V2 base 01 02 03 04, V3 05 06, V2 +4 at +6 ms
     07 08 09 0a, V3 0b 0c, V2 base at +10 ms 0d 0e 0f 10. These are the
-    layouts run through AiM's 2026 DLL for issue #195.
+    layouts run through AiM's 2026 DLL for issue #195, and through both
+    DLL builds for #196.
     """
     msgs = []
     for k, (index, _, _, _) in enumerate(SAMPLE_SIZE_PAIRS):
@@ -389,6 +390,265 @@ def expansion_sample_sizes() -> bytes:
         for i, name, decoder, width in SAMPLE_SIZE_PAIRS
     ]
     return _expansion_device(*definitions) + b"".join(msgs)
+
+
+def _raw_v1(field: int, t: int, payload: bytes) -> bytes:
+    return b"(c\x00" + struct.pack("<HBBi", field, 0x84, 6, t) + payload + b")"
+
+
+def _i16(*values: int) -> bytes:
+    return struct.pack(f"<{len(values)}h", *values)
+
+
+class _ExpansionDevice:
+    """Expansion channels from CHS index 2 up, after the Clock channel.
+
+    `channel` defines the next channel and returns its base-side V2/V3
+    field, 0x1000 | (index << 3); its +4-side field is that | 4.
+    """
+
+    def __init__(self) -> None:
+        self.definitions: list[bytes] = []
+        self.messages: list[bytes] = []
+
+    def channel(self, name: str, *, decoder: int = 4, width: int = 2, period_us: int = 2000) -> int:
+        index = 2 + len(self.definitions)
+        self.definitions.append(
+            channel(index, name, decoder, width, period_us=period_us, hardware_id=1, hardware_ref=7)
+        )
+        return 0x1000 | (index << 3)
+
+    def add(self, *messages: bytes) -> None:
+        self.messages.extend(messages)
+
+    def build(self) -> bytes:
+        return _expansion_device(*self.definitions) + b"".join(self.messages)
+
+
+def expansion_placement() -> bytes:
+    """How V2/V3 fragments form sample groups and where the samples go (issue #196).
+
+    One channel per layout, each named for it; B is the channel's base-side
+    field, P = B | 4 its +4-side field, T = 1000 ms (session 500 ms: the
+    Clock sample at 500 starts the session). int16 samples (V2 words w0 w1,
+    one V3 word) at 2 ms unless stated. These are the streams run through
+    AiM's 2026 and 2018 DLLs for issue #196; the expected samples are in
+    spec/tests/test_c_placement.py.
+    """
+    d = _ExpansionDevice()
+    v2, v3, i16, t = _raw_v2, _raw_v3, _i16, 1000
+
+    def pair(name: str, **kw) -> tuple[int, int]:
+        base = d.channel(name, **kw)
+        return base, base | 4
+
+    def two_cycles(b: int, p: int) -> tuple[bytes, ...]:
+        """The real shock-pot layout: base V2, V3, +4 V2, twice, then a base V2."""
+        return (
+            v2(b, t, i16(10, 11)),
+            v3(p, i16(20)),
+            v2(p, t + 6, i16(30, 31)),
+            v2(b, t + 10, i16(40, 41)),
+            v3(p, i16(50)),
+            v2(p, t + 16, i16(60, 61)),
+            v2(b, t + 20, i16(70, 71)),
+        )
+
+    b, p = pair("A real2")
+    d.add(*two_cycles(b, p))
+    b, p = pair("B real10", period_us=10_000)
+    d.add(*two_cycles(b, p))
+    b, p = pair("C v3first")
+    d.add(v3(p, i16(5)), v2(b, t, i16(10, 11)), v3(p, i16(20)), v2(p, t + 6, i16(30, 31)))
+    b, p = pair("D dupB")
+    d.add(
+        v2(b, t, i16(10, 11)),
+        v2(b, t + 10, i16(20, 21)),
+        v3(p, i16(30)),
+        v2(p, t + 16, i16(40, 41)),
+    )
+    b, p = pair("E dupV3")
+    d.add(
+        v2(b, t, i16(10, 11)),
+        v3(p, i16(20)),
+        v3(p, i16(25)),
+        v2(p, t + 6, i16(30, 31)),
+        v2(b, t + 12, i16(40, 41)),
+        v3(p, i16(50)),
+        v2(p, t + 18, i16(60, 61)),
+    )
+    b, p = pair("F noV3")
+    d.add(
+        v2(b, t, i16(10, 11)),
+        v2(p, t + 6, i16(30, 31)),
+        v2(b, t + 10, i16(40, 41)),
+        v2(p, t + 16, i16(60, 61)),
+    )
+    b, p = pair("G equalT", period_us=10_000)
+    d.add(
+        v2(p, t, i16(10, 11)),
+        v2(p, t, i16(20, 21)),
+        v2(p, t + 10, i16(30, 31)),
+        v2(p, t + 40, i16(40, 41)),
+    )
+    b, p = pair("H regress", period_us=10_000)
+    d.add(
+        v2(p, t, i16(10, 11)),
+        v2(p, t - 10, i16(20, 21)),
+        v2(p, t + 10, i16(30, 31)),
+        v2(p, t + 40, i16(40, 41)),
+    )
+    b, p = pair("I baseonly", period_us=10_000)
+    d.add(v2(b, t, i16(10, 11)), v2(b, t + 20, i16(20, 21)), v2(b, t + 40, i16(30, 31)))
+    b, p = pair("J tailB")
+    d.add(v2(p, t, i16(10, 11)), v2(b, t + 10, i16(20, 21)))
+    b, p = pair("K tailV3")
+    d.add(v2(p, t, i16(10, 11)), v3(p, i16(20)))
+    b, p = pair("L v3onbase")
+    d.add(
+        v2(b, t, i16(10, 11)),
+        v3(b, i16(20)),
+        v2(p, t + 6, i16(30, 31)),
+        v2(b, t + 20, i16(40, 41)),
+        v3(b, i16(50)),
+        v3(p, i16(60)),
+    )
+    b, p = pair("M v3thenP")
+    d.add(v3(p, i16(5)), v2(p, t, i16(10, 11)), v2(p, t + 10, i16(20, 21)))
+    b, p = pair("N p32", decoder=0, width=4)
+    d.add(
+        v2(b, t, bytes([1, 2, 3, 4])),
+        v3(p, bytes([5, 6])),
+        v2(p, t + 6, bytes([7, 8, 9, 10])),
+        v3(p, bytes([11, 12])),
+        v2(b, t + 10, bytes([13, 14, 15, 16])),
+        v3(p, bytes([17, 18])),
+        v2(p, t + 16, bytes([19, 20, 21, 22])),
+    )
+    b, p = pair("O p32noV3", decoder=0, width=4)
+    d.add(
+        v2(b, t, bytes([1, 2, 3, 4])),
+        v2(p, t + 6, bytes([7, 8, 9, 10])),
+        v2(b, t + 10, bytes([13, 14, 15, 16])),
+        v2(p, t + 16, bytes([19, 20, 21, 22])),
+    )
+    b, p = pair("P p8", decoder=13, width=1)
+    for k in range(4):
+        s = 16 * k
+        d.add(
+            v2(b, t + 10 * k, bytes([s + 1, s + 2, s + 3, s + 4])),
+            v3(p, bytes([s + 5, s + 6])),
+            v2(p, t + 10 * k + 6, bytes([s + 7, s + 8, s + 9, s + 10])),
+        )
+    b, p = pair("R base8", decoder=13, width=1, period_us=10_000)
+    d.add(v2(b, t, bytes([1, 2, 3, 4])), v2(b, t + 50, bytes([5, 6, 7, 8])))
+    b, p = pair("R base32", decoder=0, width=4, period_us=10_000)
+    d.add(v2(b, t, bytes([1, 2, 3, 4])), v2(b, t + 50, bytes([5, 6, 7, 8])))
+    b, p = pair("T mid")
+    d.add(
+        v2(p, t, i16(10, 11)),
+        v3(p, i16(20)),
+        v2(b, t + 4, i16(30, 31)),
+        v3(p, i16(40)),
+        v2(p, t + 10, i16(50, 51)),
+    )
+    b, p = pair("X orphV3", period_us=10_000)
+    d.add(
+        v2(p, t, i16(10, 11)),
+        v3(p, i16(20)),
+        v2(p, t + 40, i16(30, 31)),
+        v3(p, i16(40)),
+        v2(p, t + 80, i16(50, 51)),
+    )
+    b, p = pair("Y BV3only")
+    d.add(
+        v2(b, t, i16(10, 11)),
+        v3(p, i16(20)),
+        v2(b, t + 10, i16(30, 31)),
+        v3(p, i16(40)),
+        v2(b, t + 20, i16(50, 51)),
+    )
+    return d.build()
+
+
+# Sample periods of expansion_periods' "per<us>" channels, in microseconds.
+EXPANSION_PERIODS_US = (2500, 1000, 500, 1500, 999, 0, 20_000)
+
+
+def expansion_periods() -> bytes:
+    """8-byte channels, a V1 and V2 channel, and sample periods (issue #196).
+
+    W8 and W8pair have 8-byte samples, which no V2/V3 group fills. V1thenV2
+    gets V1 (c messages (field index << 3 | 4) and V2s in one file order.
+    Each per<us> channel, period <us> microseconds, gets the same +4-side
+    stream: V2 at T, V3, V2 at T + 100, T + 101 and T + 103. T = 1000 ms,
+    session 500 ms. Run through AiM's 2026 and 2018 DLLs for issue #196.
+    """
+    d = _ExpansionDevice()
+    v2, v3, i16, t = _raw_v2, _raw_v3, _i16, 1000
+    p = d.channel("W8", decoder=0, width=8, period_us=10_000) | 4
+    d.add(
+        v2(p, t, bytes([1, 2, 3, 4])),
+        v3(p, bytes([5, 6])),
+        v2(p, t + 40, bytes([7, 8, 9, 10])),
+        v2(p, t + 80, bytes([11, 12, 13, 14])),
+    )
+    b = d.channel("W8pair", decoder=0, width=8)
+    p = b | 4
+    d.add(
+        v2(b, t, bytes([1, 2, 3, 4])),
+        v3(p, bytes([5, 6])),
+        v2(p, t + 6, bytes([7, 8, 9, 10])),
+        v2(b, t + 10, bytes([11, 12, 13, 14])),
+        v2(p, t + 16, bytes([7, 8, 9, 10])),
+    )
+    b = d.channel("V1thenV2", period_us=10_000)
+    p, v1 = b | 4, ((b & 0x0FFF) >> 3 << 3) | 4
+    d.add(
+        _raw_v1(v1, t, i16(1)),
+        v2(p, t, i16(10, 11)),
+        v2(p, t + 20, i16(20, 21)),
+        _raw_v1(v1, t + 25, i16(2)),
+        _raw_v1(v1, t + 60, i16(3)),
+        v2(p, t + 50, i16(30, 31)),
+        v2(p, t + 70, i16(40, 41)),
+    )
+    for us in EXPANSION_PERIODS_US:
+        p = d.channel(f"per{us}", period_us=us) | 4
+        d.add(
+            v2(p, t, i16(10, 11)),
+            v3(p, i16(20)),
+            v2(p, t + 100, i16(30, 31)),
+            v2(p, t + 101, i16(40, 41)),
+            v2(p, t + 103, i16(50, 51)),
+        )
+    return d.build()
+
+
+def _origin_case(*messages: bytes) -> bytes:
+    definitions = [
+        channel(index, name, 4, 2, period_us=2000, hardware_id=1, hardware_ref=7)
+        for index, name in ((2, "Orig"), (3, "Dropped"))
+    ]
+    return config(*definitions) + b"".join(messages)
+
+
+def expansion_origins() -> dict[str, bytes]:
+    """The session origin with V2s that yield no kept sample (issue #196).
+
+    No other data message: the session clock starts at the first kept
+    expansion sample. Orig is index 2 (fields 0x1010 / 0x1014), Dropped
+    index 3 (0x1018 / 0x101c); 0x1ff4 encodes index 510, which has no CHS.
+    """
+    v2, i16 = _raw_v2, _i16
+    orig = (v2(0x1014, 1000, i16(10, 11)), v2(0x1014, 1010, i16(20, 21)))
+    return {
+        "v2-first": _origin_case(*orig),
+        "dropped-base-first": _origin_case(v2(0x1018, 900, i16(1, 2)), *orig),
+        "regressing-later": _origin_case(orig[0], v2(0x1014, 900, i16(1, 2)), orig[1]),
+        "unresolved-first": _origin_case(v2(0x1FF4, 900, i16(1, 2)), *orig),
+        "base-emitted-later": _origin_case(v2(0x1010, 900, i16(1, 2)), *orig),
+    }
 
 
 def gps_week() -> bytes:
@@ -447,6 +707,9 @@ def inputs() -> dict[str, bytes]:
         "expansion-reordered-ids.xrk": expansion_reordered_ids(),
         "expansion-missing-chs.xrk": expansion_missing_chs(),
         "expansion-sample-sizes.xrk": expansion_sample_sizes(),
+        "expansion-placement.xrk": expansion_placement(),
+        "expansion-periods.xrk": expansion_periods(),
+        **{f"expansion-origin-{k}.xrk": raw for k, raw in expansion_origins().items()},
         "gps-week.xrk": gps_week(),
         "laps.xrk": base
         + begin
