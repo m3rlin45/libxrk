@@ -277,8 +277,7 @@ def _spec_parse(path, details, raw_output, raw_size):
     gps_input = parsed.gps_input()
     if raw_output is not None:
         _write_pickle(raw_output, {"gps_input": gps_input, "lap_records": parsed.get_laps()})
-    details["expansion_projection"] = {}
-    return normalize_spec(parsed, path, details["expansion_projection"], gps_input)
+    return normalize_spec(parsed, path, gps_input)
 
 
 def _write_pickle(path, value):

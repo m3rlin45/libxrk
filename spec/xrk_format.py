@@ -816,16 +816,17 @@ MMessageCompiled = MMessage.compile()
 #   --------  -----  -----  ------  ---------------------  -----------------------
 #   V1        0x00   0x06   12+N    N bytes (CHS sized)    embedded at offset 7
 #   V2 long   0x00   0x08   16      4 bytes                embedded at offset 7
-#   V3 short  0x01   0x02   10      2 bytes                synthesized post-parse
+#   V3 short  0x01   0x02   10      2 bytes                none (its group's V2's)
 #
-# A V2/V3 payload holds samples of the channel's own size and encoding
-# (float16, 2 bytes, on every observed logger); see expansion_samples().
+# V2 and V3 messages carry fragments of a group of samples, put together per
+# channel in file order (_expansion_message) and split into samples of the
+# channel's own size and encoding (expansion_group_samples; float16, 2 bytes,
+# on every observed logger).
 #
 # V1 is the original format observed on MXP/MXm loggers. V2 and V3 appear on
-# newer loggers (the KK-SII fixture in tests/test_data/issue68/). See
-# scripts/investigate_missing_data/c_variant_scanner.py for the RE that
-# produced the timing rules. The V2/V3 channel_field → channel_index rule is
-# expansion_channel_index() (issue #195).
+# newer loggers (the KK-SII fixture in tests/test_data/issue68/). The V2/V3
+# channel_field → channel_index rule is expansion_channel_index() (issue
+# #195); the grouping and timing rule is _expansion_message() (issue #196).
 
 # V1 — legacy 12-byte header + CHS-sized payload.
 cMessageV1 = Struct(
@@ -843,8 +844,8 @@ cMessageV1 = Struct(
 )
 cMessageV1Compiled = cMessageV1.compile()
 
-# V2 long — 16-byte self-contained message carrying a 4-byte payload.
-# channel_index is resolved post-parse (_resolve_c_variants, by
+# V2 long — 16-byte message carrying a 4-byte payload and the timecode of its
+# group. channel_index is resolved by the parse hook (_on_data, by
 # expansion_channel_index): a V2/V3 channel_field has bits above the index
 # (0x1000 on every observed logger), so the V1 rule (>>3) does not apply.
 cMessageV2 = Struct(
@@ -856,14 +857,14 @@ cMessageV2 = Struct(
     "unk3" / Const(b"\x84"),
     "unk4" / Const(b"\x08"),
     "timecode" / Int32sl,
-    "channel_index" / Computed(-1),  # resolved post-parse
+    "channel_index" / Computed(-1),  # resolved by _on_data
     "data" / Bytes(4),
     Const(b"\x29"),
 )
 cMessageV2Compiled = cMessageV2.compile()
 
-# V3 short — 10-byte message carrying a 2-byte payload. Has no embedded
-# timecode; the inherited tc is synthesized post-parse.
+# V3 short — 10-byte message carrying a 2-byte payload. It has no timecode:
+# its samples are timed from the V2 of the group it joins (_expansion_message).
 cMessageV3 = Struct(
     Const(b"\x28\x63"),
     "msg_type" / Computed("c"),
@@ -872,8 +873,8 @@ cMessageV3 = Struct(
     "channel_field" / Int16ul,
     "unk3" / Const(b"\x84"),
     "unk4" / Const(b"\x02"),
-    "timecode" / Computed(-1),  # synthesized post-parse
-    "channel_index" / Computed(-1),  # resolved post-parse
+    "timecode" / Computed(-1),  # none on the wire
+    "channel_index" / Computed(-1),  # resolved by _on_data
     "data" / Bytes(2),
     Const(b"\x29"),
 )
@@ -921,20 +922,32 @@ def _on_header(obj, ctx):
 
 
 def _on_data(obj, ctx):
-    """Post-parse hook: collect data message into result."""
+    """Post-parse hook: collect data message into result.
+
+    A V2/V3 (c) message's channel is resolved here, against the CHS
+    channels defined so far (expansion_channel_index), so that its
+    channel_index is in the message dict and every field that resolves is
+    in ParseResult.expansion_channel_map.
+    """
     result = ctx._params.result
+    if obj.msg_type == "c" and obj.variant != "V1":
+        obj.channel_index = expansion_channel_index(obj.channel_field, result.channels)
+        if obj.channel_index >= 0:
+            result.expansion_channel_map.setdefault(obj.channel_field, obj.channel_index)
     result.messages.append(ParsedMessage(obj.msg_type, parsed=_container_to_dict(obj)))
     _accumulate(obj, result)
     _note_data_header(obj, result)
 
 
-def _samples(obj, channel_mms):
+def _samples(obj, result):
     """A data message's samples as (accumulator, channel, time, raw bytes).
 
     S and V1 (c) carry one sample at the message timecode; a G carries one
     per GRP member, all at the timecode; an M burst carries `count` samples
-    Mms apart from the timecode (none when Mms is 0). V2/V3 (c) yield nothing:
-    their channel is only known after _resolve_c_variants.
+    Mms apart from the timecode (none when Mms is 0). A V2/V3 (c) message
+    carries the samples of the group it completes, if it completes one,
+    Mms apart from the group's V2 timecode (_expansion_message; its pending
+    state is updated when this generator is consumed).
 
     This is where a sample's time is defined. It is on the logger clock, like
     the message timecode it derives from; ParseResult.channel_timecodes()
@@ -946,11 +959,19 @@ def _samples(obj, channel_mms):
             yield ("S", obj.channel_index), obj.channel_index, tc, obj.data
         case "c" if obj.variant == "V1":
             yield ("c", obj.channel_index), obj.channel_index, tc, obj.data
+        case "c":
+            group = _expansion_message(obj, result)
+            if group is not None:
+                ch = obj.channel_index
+                start, raws = group
+                mms = result.channel_mms.get(ch, 0)
+                for j, raw in enumerate(raws):
+                    yield ("c", ch), ch, start + j * mms, raw
         case "G":
             for ch, raw in zip(obj.members, obj.samples):
                 yield ("G", obj.group_index, ch), ch, tc, raw
         case "M":
-            mms = channel_mms.get(obj.channel_index, 0)
+            mms = result.channel_mms.get(obj.channel_index, 0)
             for k, raw in enumerate(obj.samples if mms else ()):
                 yield ("M", obj.channel_index), obj.channel_index, tc + k * mms, raw
 
@@ -961,33 +982,37 @@ def _accumulate(obj, result):
     Data messages interleave channels and may repeat (companion.md section 3,
     "Sample streams"). The rule: a sample is kept iff its time is strictly
     later than the last kept sample of its accumulator, one accumulator per
-    message family and channel (per group member for G). Streams are
+    message family and channel (per group member for G). V1 and V2/V3 (c)
+    messages of a channel share one accumulator, in file order. Streams are
     contiguous bytes, one CHS.data_size slot per sample; a kept sample's
     time goes to stream_times at the same position.
+
+    A V2/V3 (c) message has no stream origin of its own (_note_data_header):
+    the first kept sample of its accumulator is the candidate instead.
     """
     last = result._last_accepted
-    for key, ch, t, raw in _samples(obj, result.channel_mms):
+    expansion = obj.msg_type == "c" and obj.variant != "V1"
+    for key, ch, t, raw in _samples(obj, result):
         if t > last.get(key, -1):
             last[key] = t
             result.streams.setdefault(ch, bytearray()).extend(raw)
             result.stream_times[ch].append(t)
+            if expansion:
+                result.first_timecodes.setdefault(key, t)
 
 
 def _note_data_header(obj, result):
     """Record the first timecode seen per data stream, the inputs to time_offset().
 
-    V3 (c) messages have no timecode of their own and are skipped.
+    The key is the message's accumulator family and index. V2 and V3 (c)
+    messages are skipped: a V2 header that yields no kept sample (dropped,
+    never completed, unresolved or regressing) does not move AiM's session
+    origin (hand-built streams, issue #196), so they contribute through
+    their first kept sample instead (_accumulate).
     """
-    if obj.msg_type == "c" and obj.get("variant") == "V3":
+    if obj.msg_type == "c" and obj.variant != "V1":
         return
-    key = (
-        obj.msg_type,
-        (
-            obj.group_index
-            if obj.msg_type == "G"
-            else obj.channel_field >> 3 if obj.msg_type == "c" else obj.channel_index
-        ),
-    )
+    key = (obj.msg_type, obj.group_index if obj.msg_type == "G" else obj.channel_index)
     result.first_timecodes.setdefault(key, obj.timecode)
 
 
@@ -1239,8 +1264,8 @@ def parse_xrk_bytes(data):
       - Header messages (CHS, GRP, GPS, LAP, etc.)
       - Data messages (G, S, M, c)
       - Recursive parsing of CNF/ENF embedded header sections
-      - Post-parse resolution of V2/V3 (c-message) channel indices and
-        synthesis of V3 timecodes (see _resolve_c_variants).
+      - V2/V3 (c) expansion messages: channel resolution and sample groups,
+        in the parse hook (_on_data, _expansion_message)
 
     Args:
         data: Raw XRK file bytes (or XRZ, auto-decompressed)
@@ -1251,24 +1276,17 @@ def parse_xrk_bytes(data):
     data = _decompress_if_zlib(data)
     if isinstance(data, memoryview):
         data = bytes(data)
-    result = _parse_sequence(data)
-    _resolve_c_variants(result)
-    return result
+    return _parse_sequence(data)
 
 
 # V2/V3 (c) channel_field → CHS index (issue #195). The low 12 bits of the
 # field are the CHS index shifted left by 3, as in V1; the bits above them
 # are not part of the index (0x1 on every observed logger). The low 3 bits
-# are 0 or 4: base or +4 side of a pair (see _resolve_c_variants).
+# are 0 or 4: base or +4 side of a pair.
 EXPANSION_FIELD_INDEX_MASK = 0x0FFF
-# Payload bytes of a V2 and of a V3 message.
-EXPANSION_V2_PAYLOAD = 4
-EXPANSION_V3_PAYLOAD = 2
-# Spacing of the samples of one cycle, in ms. Both backends place V2/V3
-# samples with this constant, and so does the test-side placement
-# (_decode_c_variant_samples in spec/tests/test_spec.py); the spec's own V3
-# timecode (_resolve_c_variants) uses the channel's sample period instead.
-EXPANSION_STEP_MS = 2
+# Bit 2 of a V2/V3 channel_field: the "+4" side. A message on such a field
+# completes its channel's pending group (_expansion_message).
+EXPANSION_FIELD_EMIT_BIT = 0x4
 
 
 def expansion_channel_index(channel_field, channels):
@@ -1278,10 +1296,11 @@ def expansion_channel_index(channel_field, channels):
     `(channel_field & 0x0FFF) >> 3`, and resolves to that index if a CHS
     with that index exists. There is no other condition: not the decoder,
     the sample size, source_channel_id, hardware_ref or sample period. A
-    field with no CHS is unresolved (-1) and its samples are dropped; it
-    never moves another field onto a different channel. A resolved field's
-    payload holds samples of the channel's own size and encoding
-    (expansion_samples).
+    field with no CHS is unresolved (-1) and ignored entirely: it has no
+    pending state, completes no group, yields no sample and is no session
+    origin candidate. It never moves another field onto a different
+    channel. A resolved field's payload holds samples of the channel's own
+    size and encoding (expansion_group_samples).
 
     On the issue68 and issue84 loggers, 0x12ac → 85 LateralAcc, 0x12b4 →
     86 InlineAcc and 0x12bc → 87 VerticalAc; AiM's DLL returns the values of
@@ -1302,249 +1321,105 @@ def expansion_channel_index(channel_field, channels):
     return index if index in channels else -1
 
 
-def expansion_samples(variant, data, width):
-    """The samples of a V2 or V3 payload, in time order.
+def expansion_group_samples(v2_data, v3_data, width):
+    """The samples of a V2/V3 group, in time order.
 
-    With z = `width`, the channel's sample size (CHS.data_size), a V2 (4
-    payload bytes) holds n = 4 // z samples s0 .. s(n-1) and a V3 (2 bytes)
-    m = 2 // z, each one z-byte slot decoded with the channel's own decoder
-    like any other sample of the channel. Bytes past the last whole slot
-    are not a sample; n or m of 0 (a V3 on a 4-byte channel, anything on an
-    8-byte channel) means the message carries no sample for the channel.
+    The group's bytes are the V2 payload followed by the V3 payload, if the
+    group has a V3: 4 or 6 bytes. With z = `width`, the channel's sample
+    size (CHS.data_size): if z is 0 or the byte count is not a multiple of
+    z, the group has no sample (an int32 channel's group with a V3, any
+    group of an 8-byte channel). Otherwise the bytes are k = count / z
+    samples s0 .. s(k-1), each decoded with the channel's own decoder like
+    any other sample of the channel, and in time order they are s1, ...,
+    s(k-1), s0. For z = 2 that is V2 word 1, the V3 word, V2 word 0.
 
-    In time order a V2's first sample is its newest: s1, s2, ..., s(n-1),
-    s0. A V3's samples are in payload order: s0, s1.
-
-    AiM's 2026 DLL confirms n, m, the decode and this order for V2 messages
-    on orphan fields with z = 1, 2 and 4, and the order of the first cycle
-    of a pair with z = 1 and 2 (hand-built streams, issue #195).
+    AiM's DLL (2026 and 2018 builds) returns exactly these samples, in this
+    order, for z = 1, 2 and 4 with and without a V3, and none for z = 4 with
+    a V3 and for z = 8 (hand-built streams, issue #196).
 
     Args:
-        variant: "V2" or "V3".
-        data: The message's payload bytes.
+        v2_data: The group's V2 payload, 4 bytes.
+        v3_data: The group's V3 payload, 2 bytes, or None.
         width: The channel's sample size in bytes.
 
     Returns:
         A list of raw z-byte samples, oldest first.
     """
-    count = len(data) // width if width > 0 else 0
-    samples = [bytes(data[k * width : (k + 1) * width]) for k in range(count)]
-    return samples[1:] + samples[:1] if variant == "V2" else samples
+    data = bytes(v2_data) + (bytes(v3_data) if v3_data is not None else b"")
+    if width <= 0 or len(data) % width:
+        return []
+    samples = [data[k : k + width] for k in range(0, len(data), width)]
+    return samples[1:] + samples[:1]
 
 
-def expansion_sample_slots(variant, base_side, width, step=EXPANSION_STEP_MS):
-    """Where the samples of a V2/V3 message go in time, and their priority.
+def _expansion_message(obj, result):
+    """Apply a V2/V3 (c) message to its channel's pending group (issue #196).
 
-    The slot table, with n = 4 // z and m = 2 // z (expansion_samples) and
-    j counting the samples in time order from 0:
+    The rule, per CHS channel c (expansion_channel_index; a field that does
+    not resolve is ignored entirely), over the V2/V3 messages of every field
+    that resolves to c, in file order:
 
-      V2, +4 side (low nibble 4 or c; orphan fields included): sample j at
-          tc - 2*step + j*step. Priority 1.
-      V2, base side (low nibble 0 or 8): the older samples s1 .. s(n-1) at
-          tc - 2*step + j*step (j = 0 .. n-2), s0 at
-          tc - 2*step + (n - 1 + m)*step. Priority 3.
-      V3: sample j at anchor + j*step (expansion_v3_anchor). Priority 2.
+      1. A channel has at most one pending V2 (its timecode T and payload)
+         and one pending V3 (its payload).
+      2. A V2 is retained only if no V2 is pending, a V3 only if no V3 is
+         pending; a message that is not retained is dropped, but still
+         counts for step 3. A V3 may come before its V2, and on either
+         field of a pair.
+      3. Then, if the message's field has bit 2 set (channel_field & 4, the
+         "+4" side) and a V2 is pending, the group is complete: it is
+         emitted and both pending slots are cleared. A message on a field
+         with bit 2 clear (the base side) never completes a group.
+      4. The group's samples are expansion_group_samples(V2, V3, z).
+      5. Sample j (time order, from 0) is at logger time T + j * Mms, Mms =
+         the channel's CHS period in whole ms (ParseResult.channel_mms), the
+         convention of M bursts. With Mms 0 every sample is at T, and only
+         the first can be kept (step 6).
+      6. Each sample goes through the channel's (c accumulator, the one V1
+         messages of the channel use (_accumulate): it is kept iff its time
+         is strictly later than the accumulator's last kept time.
+      7. A group still pending at the end of the file is dropped.
 
-    Higher priority wins when two samples of a channel land on one
-    timecode. With step = 2 ms and z = 2 (n = 2, m = 1) this is the
-    placement every reader used before sample sizes other than 2 bytes
-    were read: +4 side s1 @ tc-4, s0 @ tc-2; base side s1 @ tc-4, s0 @ tc;
-    V3 one sample at the anchor.
+    Verified against AiM's DLL (2026 and 2018 builds, which agree), on real
+    files: on the issue68 and issue84 fixtures, all seven expansion streams
+    of each (three accelerometers on single +4 fields, four shock pots on
+    base/+4 pairs, all float16, Mms 10 and 2) equal the DLL's (time, value)
+    arrays exactly, with the session clock from time_offset(). That needs
+    the state per channel, not per field, and "strictly later", not "not
+    earlier". Verified only on hand-built streams: every step above in
+    isolation, including V3 before V2, repeated V2 and V3 fragments,
+    base-only fields, V3 on a single field, 1-, 2-, 4- and 8-byte samples,
+    a V1 and V2 on one channel, equal and regressing timecodes, unfinished
+    tails, Mms of 0 and 20 ms, and the session origin (_note_data_header).
 
-    The timecodes are libxrk's extension, not the DLL's: the DLL spaces
-    V2/V3 samples by the channel's sample period and has no 4 ms offset
-    (#196), and nothing beyond the first cycle of a 1-byte pair, or about
-    a 4-byte pair, has been compared with it.
-
-    Args:
-        variant: "V2" or "V3".
-        base_side: True for a base-side field (low nibble 0 or 8).
-        width: The channel's sample size in bytes.
-        step: The spacing in ms.
-
-    Returns:
-        (offsets, priority): one offset in ms per sample of
-        expansion_samples, from the V2 timecode or the V3 anchor.
-    """
-    n = EXPANSION_V2_PAYLOAD // width if width > 0 else 0
-    m = EXPANSION_V3_PAYLOAD // width if width > 0 else 0
-    if variant == "V3":
-        return [j * step for j in range(m)], 2
-    first = -2 * step
-    if not base_side:
-        return [first + j * step for j in range(n)], 1
-    if n == 0:
-        return [], 3
-    return [first + j * step for j in range(n - 1)] + [first + (n - 1 + m) * step], 3
-
-
-def expansion_v3_anchor(anchor_tc, base_anchor, width, step=EXPANSION_STEP_MS):
-    """The time of a V3 message's first sample.
-
-    A V3 takes its time from the latest V2 of its pair in file order: when
-    that is the base V2, anchor = base_tc - 2*step + (n - 1)*step, the slot
-    after the base V2's older samples; when it is the +4 V2, anchor =
-    plus4_tc + (n - 1)*step. For z = 2 (n = 2) these are base_tc - step
-    and plus4_tc + step.
+    libxrk's own choice: the DLL times a channel whose period is not a whole
+    number of ms (2.5 ms, 0.5 ms, 0.999 ms ...) in microseconds; libxrk
+    truncates the period to whole ms here exactly as for M bursts (#147,
+    #148).
 
     Args:
-        anchor_tc: The timecode of the latest V2 of the pair.
-        base_anchor: True if that V2 is on the base side.
-        width: The channel's sample size in bytes.
-        step: The spacing in ms.
+        obj: A parsed V2 or V3 message, its channel_index resolved.
+        result: The ParseResult being built.
 
     Returns:
-        The anchor timecode in ms.
+        (T, [raw samples in time order]) for the group the message
+        completes, or None.
     """
-    n = EXPANSION_V2_PAYLOAD // width if width > 0 else 0
-    return anchor_tc + (n - 1) * step - (2 * step if base_anchor else 0)
-
-
-def _resolve_c_variants(result):
-    """Resolve V2/V3 c-message channel_index and synthesize V3 timecodes.
-
-    The steps:
-      1. Collect every distinct (channel_field) observed in V2 or V3 messages.
-      2. Form "pairs" (base, base+4) where the +4 field carries V2 messages.
-         Each pair represents a single high-rate (~500Hz) channel (shock pot).
-      3. Orphan channel_fields (no pair partner) represent a mid-rate
-         (~100Hz) channel (accelerometer). A +4 field with no V2 of its own
-         whose base carries V2 is neither (#173) and stays unresolved.
-      4. Resolve each field of a pair or orphan to the CHS channel it
-         encodes (expansion_channel_index); both fields of a pair encode the
-         same index. Populate result.expansion_channel_map with every field
-         that resolves.
-      5. Walk messages in order, synthesizing V3 timecode via a branching
-         rule (expansion_v3_anchor with step = the channel's period mms):
-         for 2-byte samples, V3.tc = last_V2(base).tc - mms if V2(base) was
-         most recently seen on this pair, else last_V2(+4).tc + mms. Both
-         formulations give the same cycle-center tc under uniform 10ms
-         cycles; the branch handles occasional 11ms "long" cycles where a
-         single rule would place V3 off by 1-2ms. The V3 timecode is the
-         time of its first sample.
-
-    Leaves V1 messages untouched. Messages whose channel_field could not
-    be resolved keep channel_index = -1 (caller may skip these).
-
-    Known residual discrepancies vs AIM DLL (issue68 fixture, ≈213k LR
-    samples):
-      - Total sample count agrees with DLL to within 0.01% (21 "extra"
-        spec samples at tcs DLL doesn't report — these are V2[1] values
-        whose fp16 value does not appear in the DLL output at any tc,
-        suggesting DLL internally filters or discards redundant
-        re-transmissions that the raw wire carries).
-      - About 30 samples out of 213k (<0.02%) land at the correct tc
-        but with a wire-level value that disagrees with DLL at that tc
-        by more than fp16 rounding. The spec's value is the direct
-        decode of the fp16 bytes; DLL appears to apply a proprietary
-        interpolation/smoothing we cannot replicate without its source.
-      - Cumulatively, 99.97% of spec (tc, value) tuples match DLL
-        exactly. All downstream backends (Cython, Rust) conform to the
-        spec's decode, so they will exhibit the same DLL offset.
-    """
-    # Phase 1 — discover V2/V3 channel_fields from parsed messages.
-    v2_fields = set()
-    v3_fields = set()
-    for m in result.messages:
-        if m.msg_type != "c" or not m.parsed:
-            continue
-        variant = m.parsed.get("variant")
-        if variant == "V2":
-            v2_fields.add(m.parsed["channel_field"])
-        elif variant == "V3":
-            v3_fields.add(m.parsed["channel_field"])
-    if not (v2_fields or v3_fields):
-        return  # no new-format messages; nothing to resolve
-
-    # Phase 2 — partition channel_fields into pairs and orphans.
-    pairs = []  # list of (base, plus4); base has low nibble in {0, 8}
-    orphans = []  # list of single channel_fields with no partner
-    processed = set()
-    for cf in sorted(v2_fields | v3_fields):
-        if cf in processed:
-            continue
-        low = cf & 0xF
-        if low in (0x0, 0x8):
-            partner = cf | 0x4  # base+4
-            if partner in v2_fields:
-                pairs.append((cf, partner))
-                processed.add(cf)
-                processed.add(partner)
-                continue
-        elif low in (0x4, 0xC):
-            partner = cf & ~0x4  # base (same high bits, low nibble cleared of +4)
-            if partner in v2_fields:
-                # Already captured under its base above; shouldn't happen
-                # due to sort order, but handle defensively.
-                continue
-        orphans.append(cf)
-        processed.add(cf)
-
-    # Phase 3 — resolve each field to the channel it encodes. A field that
-    # does not resolve is left out of the map; no other field moves.
-    for cf in [f for pair in pairs for f in pair] + orphans:
-        ch_idx = expansion_channel_index(cf, result.channels)
-        if ch_idx >= 0:
-            result.expansion_channel_map[cf] = ch_idx
-
-    # Phase 4 — patch message dicts: channel_index for V2/V3, synthesized
-    # timecode for V3. V3 messages always appear on the "+4" side of a pair
-    # (channel_field with low nibble 4 or c). Their timecode is the cycle
-    # center sample — equivalent to last_V2(base).tc − mms OR
-    # last_V2(+4).tc + mms depending on which variant most recently preceded
-    # the V3 in file order. This rule reproduces the AIM DLL's sample
-    # timestamps to 99.97% accuracy on the issue68 fixture — see
-    # c_variant_scanner.py for the value-correlation analysis.
-    #
-    # The two formulations agree under stable 10ms cycles; the branch is
-    # needed to track cycle-boundary drift (11ms "long" cycles) which
-    # otherwise cause ~1% of V3 tcs to be off by 1-2ms.
-    pair_fields = {}  # channel_index -> (base_cf, plus4_cf) for paired channels
-    for cf, ch_idx in result.expansion_channel_map.items():
-        partner = cf ^ 0x4
-        if (
-            partner in result.expansion_channel_map
-            and result.expansion_channel_map[partner] == ch_idx
-        ):
-            base = min(cf, partner)
-            plus4 = max(cf, partner)
-            pair_fields[ch_idx] = (base, plus4)
-
-    last_v2_base_tc = {}  # channel_index -> last V2(base).tc in file order
-    last_v2_plus4_tc = {}  # channel_index -> last V2(+4).tc in file order
-    last_v2_base_pos = {}  # channel_index -> file order index
-    last_v2_plus4_pos = {}
-    for pos, m in enumerate(result.messages):
-        if m.msg_type != "c" or not m.parsed:
-            continue
-        variant = m.parsed.get("variant")
-        if variant == "V1":
-            continue
-        cf = m.parsed["channel_field"]
-        ch_idx = result.expansion_channel_map.get(cf, -1)
-        m.parsed["channel_index"] = ch_idx
-        if variant == "V2":
-            if ch_idx in pair_fields:
-                base, plus4 = pair_fields[ch_idx]
-                if cf == base:
-                    last_v2_base_tc[ch_idx] = m.parsed["timecode"]
-                    last_v2_base_pos[ch_idx] = pos
-                else:
-                    last_v2_plus4_tc[ch_idx] = m.parsed["timecode"]
-                    last_v2_plus4_pos[ch_idx] = pos
-        elif variant == "V3":
-            mms = result.channel_mms.get(ch_idx, 2)
-            base_tc = last_v2_base_tc.get(ch_idx)
-            plus4_tc = last_v2_plus4_tc.get(ch_idx)
-            base_pos = last_v2_base_pos.get(ch_idx, -1)
-            plus4_pos = last_v2_plus4_pos.get(ch_idx, -1)
-            if base_tc is None and plus4_tc is None:
-                continue  # no anchor — leave tc = -1
-            width = result.channel_sizes.get(ch_idx, 0)
-            if base_pos >= plus4_pos and base_tc is not None:
-                m.parsed["timecode"] = expansion_v3_anchor(base_tc, True, width, mms)
-            elif plus4_tc is not None:
-                m.parsed["timecode"] = expansion_v3_anchor(plus4_tc, False, width, mms)
+    ch = obj.channel_index
+    if ch < 0:
+        return None
+    pending = result._expansion_pending.get(ch)
+    if pending is None:
+        pending = result._expansion_pending[ch] = [None, None]
+    if obj.variant == "V2":
+        if pending[0] is None:
+            pending[0] = (obj.timecode, bytes(obj.data))
+    elif pending[1] is None:
+        pending[1] = bytes(obj.data)
+    if not obj.channel_field & EXPANSION_FIELD_EMIT_BIT or pending[0] is None:
+        return None
+    (start, v2_data), v3_data = pending
+    pending[0] = pending[1] = None
+    return start, expansion_group_samples(v2_data, v3_data, result.channel_sizes[ch])
 
 
 def parse_xrk_file(filepath):
@@ -1575,9 +1450,9 @@ class ParseResult:
     gps_payloads: list = field(default_factory=list)  # List of raw GPS payload bytes (56B each)
     gnfi_payloads: list = field(default_factory=list)  # List of raw GNFI payload bytes (32B each)
     leftover_bytes: int = 0  # Non-zero means unparsed trailing data
-    # Populated post-parse for V2/V3 c-message resolution. Maps a (c)
-    # channel_field observed in a V2 or V3 message to the CHS channel index
-    # it carries data for. See expansion_channel_index() for the rule.
+    # Every (c) channel_field observed in a V2 or V3 message that resolved,
+    # mapped to the CHS channel index it carries data for. See
+    # expansion_channel_index() for the rule.
     expansion_channel_map: dict = field(default_factory=dict)  # {channel_field: channel_index}
     # GRP members that have a CHS, by group_index: a G payload's layout.
     group_members: dict = field(default_factory=dict)  # {group_index: [channel_index]}
@@ -1589,6 +1464,9 @@ class ParseResult:
     # defaultdict, so the per-sample append in _accumulate allocates nothing.
     stream_times: dict = field(default_factory=lambda: defaultdict(lambda: array("i")))
     _last_accepted: dict = field(default_factory=dict)  # {accumulator: last kept time}
+    # The pending V2/V3 group per channel (_expansion_message):
+    # {channel_index: [(V2 timecode, V2 payload) or None, V3 payload or None]}.
+    _expansion_pending: dict = field(default_factory=dict)
     # The first timecode per data stream. See _note_data_header.
     first_timecodes: dict = field(default_factory=dict)  # {(msg_type, index): timecode}
 

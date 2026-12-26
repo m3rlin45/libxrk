@@ -24,6 +24,11 @@ struct Accum {
     data: Vec<u8>,
     /// M-message timecodes (stored separately because M-messages expand)
     timecodes: Vec<i32>,
+    /// V2/V3 (c) pending group of a channel, in its c accumulator
+    /// (`expansion_message`): the V2's timecode and payload.
+    exp_v2: Option<(i32, [u8; 4])>,
+    /// The pending V3's payload.
+    exp_v3: Option<[u8; 2]>,
 }
 
 impl Accum {
@@ -34,6 +39,8 @@ impl Accum {
             mms: 0,
             data: Vec::new(),
             timecodes: Vec::new(),
+            exp_v2: None,
+            exp_v3: None,
         }
     }
 }
@@ -292,7 +299,6 @@ pub fn parse_xrk_with_interval(
             data.len()
         )));
     }
-    resolve_c_variants(&mut state);
     state.finalize()
 }
 
@@ -315,17 +321,6 @@ struct ParserState {
     last_time: Option<i64>,
     /// ENF sub-messages: each entry is the sub-parsed messages from one ENF message
     enf_sub_messages: Vec<HashMap<u32, Vec<HeaderMessage>>>,
-    /// Buffer for V2/V3 (c)-message variants — see spec/xrk_format.py
-    /// :_resolve_c_variants. Keyed by channel_field, in file order. The
-    /// samples are split and placed once the field's channel, and so its
-    /// sample size, is known (resolve_c_variants).
-    v2v3_by_cf: HashMap<u16, Vec<ExpansionMessage>>,
-    /// Most-recent V2(base).tc per base ch_field (for V3 tc synthesis).
-    last_v2_base_tc: HashMap<u16, (i32, u32)>,
-    /// Most-recent V2(+4).tc per plus4 ch_field.
-    last_v2_plus4_tc: HashMap<u16, (i32, u32)>,
-    /// File-order counter for c-message variants.
-    c_var_pos: u32,
     /// See `ParseResult::unparsed_runs`.
     unparsed_runs: Vec<(usize, usize)>,
     /// See `ParseResult::fragments`.
@@ -390,10 +385,6 @@ impl ParserState {
             time_offset: None,
             last_time: None,
             enf_sub_messages: Vec::new(),
-            v2v3_by_cf: HashMap::new(),
-            last_v2_base_tc: HashMap::new(),
-            last_v2_plus4_tc: HashMap::new(),
-            c_var_pos: 0,
             unparsed_runs: Vec::new(),
             fragments: 0,
             quiet: false,
@@ -502,9 +493,11 @@ impl ParserState {
         self.ensure_accum(1, idx);
         self.gc_data[1][idx].add_helper = chs.data_size as usize + 9;
 
-        // c messages: add_helper = data_size + 12
+        // c messages: add_helper = data_size + 12; mms times V2/V3 samples
+        // (expansion_message).
         self.ensure_accum(2, idx);
         self.gc_data[2][idx].add_helper = chs.data_size as usize + 12;
+        self.gc_data[2][idx].mms = chs.mms();
 
         // M messages: add_helper = data_size (just the sample data per count)
         self.ensure_accum(3, idx);
@@ -749,19 +742,23 @@ fn prescan(data: &[u8], state: &mut ParserState) -> PrescanResult {
                                     }
                                 }
                             }
-                            // V2/V3 prescan: we don't know channel_index yet
-                            // (resolved after the full scan), so we can't
-                            // attribute bytes to a specific gc_data[2] slot.
-                            // Just advance past the known-size frame so the
-                            // scanner doesn't fall into bad-bytes recovery.
-                            // Over/under-allocation of the target slot is
-                            // harmless — organic Vec growth covers it.
-                            if unk1 == 0 && unk4 == 8 && pos + 16 <= len && data[pos + 15] == b')' {
-                                pos += 16;
-                                continue;
-                            }
-                            if unk1 == 1 && unk4 == 2 && pos + 10 <= len && data[pos + 9] == b')' {
-                                pos += 10;
+                            // V2/V3 prescan: at most payload / width samples,
+                            // each a V1-layout row (4-byte timecode + width),
+                            // on the channel the field encodes. Over-counting
+                            // (dropped fragments, overlaps) is harmless.
+                            let (size, payload): (usize, usize) = match (unk1, unk4) {
+                                (0, 8) => (16, 4),
+                                (1, 2) => (10, 2),
+                                _ => (0, 0),
+                            };
+                            if size > 0 && pos + size <= len && data[pos + size - 1] == b')' {
+                                if let Some(index) = expansion_accum_index(channel_field, state) {
+                                    let width = state.gc_data[2][index].add_helper - 12;
+                                    if let Some(rows) = payload.checked_div(width) {
+                                        hints.add_data_bytes(2, index, rows * (width + 4));
+                                    }
+                                }
+                                pos += size;
                                 continue;
                             }
                         }
@@ -1230,10 +1227,10 @@ fn try_parse_m_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
 
 /// Try to parse a c (expansion channel) message.
 ///
-/// Three variants coexist on AIM loggers — see spec/docs/unknown_regions.md
-/// and spec/xrk_format.py:_resolve_c_variants. Dispatches on (unk1, unk4);
-/// V1 writes into gc_data[2] directly, V2/V3 buffer into v2v3_by_cf for
-/// post-parse channel_index resolution and tc synthesis.
+/// Three variants coexist on AIM loggers — see spec/docs/unknown_regions.md.
+/// Dispatches on (unk1, unk4). V1 writes into gc_data[2] directly; V2/V3
+/// join their channel's pending group (`expansion_message`), whose samples
+/// go into the same accumulator.
 fn try_parse_c_message(data: &[u8], pos: usize, state: &mut ParserState) -> Option<usize> {
     if pos + 7 > data.len() {
         return None;
@@ -1277,68 +1274,44 @@ fn try_parse_c_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
             }
             Some(total_size)
         }
-        // V2 long: 16 bytes, a 4-byte payload. Placed once its channel's
-        // sample size is known (expansion_slot).
+        // V2 long: 16 bytes, a timecode and a 4-byte payload.
         (0, 8) => {
             if pos + 16 > data.len() || data[pos + 15] != b')' {
                 return None;
             }
-            let timecode =
-                i32::from_le_bytes([data[pos + 7], data[pos + 8], data[pos + 9], data[pos + 10]]);
-            let low = channel_field & 0xF;
-            let base_side = low == 0 || low == 8;
-            let pos_ctr = state.c_var_pos;
-            state.c_var_pos = pos_ctr.wrapping_add(1);
-            state
-                .v2v3_by_cf
-                .entry(channel_field)
-                .or_default()
-                .push(ExpansionMessage {
-                    tc: timecode,
-                    kind: ExpansionKind::V2 { base_side },
-                    payload: data[pos + 11..pos + 15].to_vec(),
-                });
-            let last = if base_side {
-                &mut state.last_v2_base_tc
-            } else {
-                &mut state.last_v2_plus4_tc
-            };
-            last.insert(channel_field, (timecode, pos_ctr));
+            if let Some(index) = expansion_accum_index(channel_field, state) {
+                let timecode = i32::from_le_bytes([
+                    data[pos + 7],
+                    data[pos + 8],
+                    data[pos + 9],
+                    data[pos + 10],
+                ]);
+                let payload = [
+                    data[pos + 11],
+                    data[pos + 12],
+                    data[pos + 13],
+                    data[pos + 14],
+                ];
+                expansion_message(
+                    &mut state.gc_data[2][index],
+                    ExpansionFragment::V2(timecode, payload),
+                    channel_field & EXPANSION_FIELD_EMIT_BIT != 0,
+                );
+            }
             Some(16)
         }
-        // V3 short: 10 bytes, a 2-byte payload, timed from the latest V2 of
-        // its pair in file order (expansion_v3_anchor).
+        // V3 short: 10 bytes, a 2-byte payload and no timecode.
         (1, 2) => {
             if pos + 10 > data.len() || data[pos + 9] != b')' {
                 return None;
             }
-            let base_cf = channel_field ^ 0x4;
-            let base_entry = state.last_v2_base_tc.get(&base_cf).copied();
-            let plus4_entry = state.last_v2_plus4_tc.get(&channel_field).copied();
-            let anchor = match (base_entry, plus4_entry) {
-                (Some((tc_b, pos_b)), Some((tc_p, pos_p))) => {
-                    if pos_b >= pos_p {
-                        Some((tc_b, true))
-                    } else {
-                        Some((tc_p, false))
-                    }
-                }
-                (Some((tc_b, _)), None) => Some((tc_b, true)),
-                (None, Some((tc_p, _))) => Some((tc_p, false)),
-                (None, None) => None,
-            };
-            if let Some((tc, base_anchor)) = anchor {
-                state
-                    .v2v3_by_cf
-                    .entry(channel_field)
-                    .or_default()
-                    .push(ExpansionMessage {
-                        tc,
-                        kind: ExpansionKind::V3 { base_anchor },
-                        payload: data[pos + 7..pos + 9].to_vec(),
-                    });
+            if let Some(index) = expansion_accum_index(channel_field, state) {
+                expansion_message(
+                    &mut state.gc_data[2][index],
+                    ExpansionFragment::V3([data[pos + 7], data[pos + 8]]),
+                    channel_field & EXPANSION_FIELD_EMIT_BIT != 0,
+                );
             }
-            state.c_var_pos = state.c_var_pos.wrapping_add(1);
             Some(10)
         }
         // Unknown variant — return None so the bad-bytes recovery advances
@@ -1348,191 +1321,87 @@ fn try_parse_c_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
     }
 }
 
-/// A V2/V3 (c) message buffered until its channel, and so its sample size,
-/// is known.
-struct ExpansionMessage {
-    /// V2: the message's timecode. V3: the timecode of the V2 it is timed
-    /// from.
-    tc: i32,
-    kind: ExpansionKind,
-    /// The payload: 4 bytes for a V2, 2 for a V3.
-    payload: Vec<u8>,
-}
-
+/// A V2/V3 (c) message's contribution to its channel's pending group.
 #[derive(Clone, Copy)]
-enum ExpansionKind {
-    /// `base_side`: the field's low nibble is 0 or 8.
-    V2 { base_side: bool },
-    /// `base_anchor`: timed from a base-side V2 (else from a +4-side V2).
-    V3 { base_anchor: bool },
+enum ExpansionFragment {
+    /// A V2: its timecode and 4-byte payload.
+    V2(i32, [u8; 4]),
+    /// A V3: its 2-byte payload (a V3 has no timecode).
+    V3([u8; 2]),
 }
 
-/// Spacing of a cycle's V2/V3 samples in ms.
-const EXPANSION_STEP_MS: i32 = 2;
+/// Bit 2 of a V2/V3 channel_field, the "+4" side: a message on such a field
+/// completes its channel's pending group.
+const EXPANSION_FIELD_EMIT_BIT: u16 = 0x4;
 
-/// The CHS channel a V2/V3 (c) message's channel_field carries, or None
-/// (spec/xrk_format.py:expansion_channel_index, issue #195).
+/// The c accumulator of the CHS channel a V2/V3 (c) message's channel_field
+/// carries, or None (spec/xrk_format.py:expansion_channel_index, issue #195).
 ///
 /// The field encodes the CHS index as `(channel_field & 0x0FFF) >> 3` and
 /// resolves to it if a CHS with that index exists; there is no other
-/// condition. Each field resolves on its own, so an unresolved field never
-/// moves another onto a different channel.
-fn expansion_channel_index(
-    channel_field: u16,
-    channels: &HashMap<u16, ChannelInfo>,
-) -> Option<u16> {
-    let index = (channel_field & 0x0FFF) >> 3;
-    channels.contains_key(&index).then_some(index)
+/// condition. A field that does not resolve is ignored entirely. Every
+/// registered CHS has a c accumulator with `add_helper = data_size + 12`
+/// (`register_chs`); other slots keep the initial 1.
+fn expansion_accum_index(channel_field: u16, state: &ParserState) -> Option<usize> {
+    let index = ((channel_field & 0x0FFF) >> 3) as usize;
+    state.gc_data[2]
+        .get(index)
+        .filter(|acc| acc.add_helper >= 12)
+        .map(|_| index)
 }
 
-/// Samples per V2 (n) and per V3 (m) for a channel of `width`-byte samples.
-fn expansion_counts(width: usize) -> (usize, usize) {
-    (
-        4usize.checked_div(width).unwrap_or(0),
-        2usize.checked_div(width).unwrap_or(0),
-    )
-}
-
-/// The samples of a V2/V3 payload in time order
-/// (spec/xrk_format.py:expansion_samples): `width`-byte slots s0, s1, ...;
-/// a V2's first sample is its newest (s1 .. s(n-1), s0), a V3's are in
-/// payload order.
-fn expansion_samples(kind: ExpansionKind, payload: &[u8], width: usize) -> Vec<&[u8]> {
-    let count = payload.len().checked_div(width).unwrap_or(0);
-    let mut samples: Vec<&[u8]> = payload.chunks_exact(width.max(1)).take(count).collect();
-    if matches!(kind, ExpansionKind::V2 { .. }) && count > 0 {
-        samples.rotate_left(1);
-    }
-    samples
-}
-
-/// Offset in ms of a message's j-th sample in time order, from the V2
-/// timecode or the V3 anchor, and its priority
-/// (spec/xrk_format.py:expansion_sample_slots). For 2-byte samples: +4
-/// side s1 @ tc-4, s0 @ tc-2 (priority 1); base side s1 @ tc-4, s0 @ tc
-/// (priority 3); V3 one sample at the anchor (priority 2).
-fn expansion_slot(kind: ExpansionKind, j: usize, width: usize) -> (i32, u8) {
-    let (n, m) = expansion_counts(width);
-    let first = -2 * EXPANSION_STEP_MS;
-    match kind {
-        ExpansionKind::V3 { .. } => (j as i32 * EXPANSION_STEP_MS, 2),
-        ExpansionKind::V2 { base_side: false } => (first + j as i32 * EXPANSION_STEP_MS, 1),
-        ExpansionKind::V2 { base_side: true } => {
-            let k = if j + 1 == n { n - 1 + m } else { j };
-            (first + k as i32 * EXPANSION_STEP_MS, 3)
+/// Apply a V2/V3 (c) message to its channel's pending group
+/// (spec/xrk_format.py:_expansion_message, issue #196).
+///
+/// `acc` is the channel's c accumulator, shared with its V1 messages. A V2
+/// is retained only if no V2 is pending, a V3 only if no V3 is pending. Then,
+/// if the message's field has bit 2 set (`completes`) and a V2 is pending,
+/// the group (the V2 payload, then the V3's if one is pending) is emitted
+/// and both slots cleared: split into `width`-byte samples s0 .. s(k-1)
+/// (none when the byte count is not a multiple of the width), in time order
+/// s1 .. s(k-1), s0, sample j at the V2 timecode + j * mms, each appended as
+/// a V1-layout row (timecode + sample) if strictly later than the
+/// accumulator's last kept time.
+fn expansion_message(acc: &mut Accum, fragment: ExpansionFragment, completes: bool) {
+    match fragment {
+        ExpansionFragment::V2(timecode, payload) => {
+            if acc.exp_v2.is_none() {
+                acc.exp_v2 = Some((timecode, payload));
+            }
+        }
+        ExpansionFragment::V3(payload) => {
+            if acc.exp_v3.is_none() {
+                acc.exp_v3 = Some(payload);
+            }
         }
     }
-}
-
-/// The time of a V3 message's first sample (spec/xrk_format.py
-/// :expansion_v3_anchor): base_tc - 4 + 2(n-1) when timed from a base V2,
-/// plus4_tc + 2(n-1) when timed from a +4 V2.
-fn expansion_v3_anchor(anchor_tc: i32, base_anchor: bool, width: usize) -> i32 {
-    let (n, _) = expansion_counts(width);
-    let shift = if base_anchor {
-        2 * EXPANSION_STEP_MS
-    } else {
-        0
-    };
-    anchor_tc + (n as i32 - 1) * EXPANSION_STEP_MS - shift
-}
-
-/// After the main scan completes, resolve V2/V3 channel_fields to channel
-/// indices as spec/xrk_format.py:_resolve_c_variants does, then migrate
-/// buffered samples into gc_data[2] (same normalized layout as V1 rows:
-/// tc(4) + data(N)).
-fn resolve_c_variants(state: &mut ParserState) {
-    if state.v2v3_by_cf.is_empty() {
+    if !completes {
         return;
     }
-
-    // Phase 1 — partition observed V2/V3 channel_fields into pairs and orphans.
-    let cf_set: std::collections::BTreeSet<u16> = state.v2v3_by_cf.keys().copied().collect();
-    let mut pairs: Vec<(u16, u16)> = Vec::new();
-    let mut orphans: Vec<u16> = Vec::new();
-    let mut processed: std::collections::HashSet<u16> = std::collections::HashSet::new();
-    for &cf in &cf_set {
-        if processed.contains(&cf) {
-            continue;
+    let Some((start, v2)) = acc.exp_v2.take() else {
+        return;
+    };
+    let mut group = [0u8; 6];
+    group[..4].copy_from_slice(&v2);
+    let count = match acc.exp_v3.take() {
+        Some(v3) => {
+            group[4..].copy_from_slice(&v3);
+            6
         }
-        let low = cf & 0xF;
-        if (low == 0x0 || low == 0x8) && cf_set.contains(&(cf | 0x4)) {
-            let partner = cf | 0x4;
-            pairs.push((cf, partner));
-            processed.insert(cf);
-            processed.insert(partner);
-        } else if (low == 0x4 || low == 0xC) && cf_set.contains(&(cf & !0x4)) {
-            // Partner already handled via base pass.
-            continue;
-        } else {
-            orphans.push(cf);
-            processed.insert(cf);
-        }
+        None => 4,
+    };
+    let width = acc.add_helper - 12;
+    if width == 0 || count % width != 0 {
+        return;
     }
-
-    // Phase 2 — build the channel_field → channel_index map: each field of
-    // a pair or orphan resolves to the channel it encodes. A field that does
-    // not resolve is left out of the map; no other field moves.
-    let mut expansion_map: HashMap<u16, u16> = HashMap::new();
-    let fields = pairs
-        .iter()
-        .flat_map(|&(base, plus4)| [base, plus4])
-        .chain(orphans.iter().copied());
-    for cf in fields {
-        if let Some(ch_idx) = expansion_channel_index(cf, &state.channels) {
-            expansion_map.insert(cf, ch_idx);
-        }
-    }
-
-    // Phase 3 — per-channel sample collection with priority resolution:
-    // split each payload into the channel's own samples and place them.
-    let mut per_channel: HashMap<u16, HashMap<i32, (Vec<u8>, u8)>> = HashMap::new();
-    for (&cf, messages) in &state.v2v3_by_cf {
-        let Some(&ch_idx) = expansion_map.get(&cf) else {
-            continue;
-        };
-        let width = state.channel_sizes.get(&ch_idx).copied().unwrap_or(0) as usize;
-        let bucket = per_channel.entry(ch_idx).or_default();
-        for msg in messages {
-            let start = match msg.kind {
-                ExpansionKind::V2 { .. } => msg.tc,
-                ExpansionKind::V3 { base_anchor } => {
-                    expansion_v3_anchor(msg.tc, base_anchor, width)
-                }
-            };
-            for (j, raw) in expansion_samples(msg.kind, &msg.payload, width)
-                .into_iter()
-                .enumerate()
-            {
-                let (offset, prio) = expansion_slot(msg.kind, j, width);
-                let slot = bucket
-                    .entry(start + offset)
-                    .or_insert_with(|| (Vec::new(), 0));
-                if prio > slot.1 {
-                    *slot = (raw.to_vec(), prio);
-                }
-            }
-        }
-    }
-
-    // Phase 4 — migrate into gc_data[2] in strictly increasing tc order.
-    // Row layout matches V1: 4 bytes tc + N bytes data. add_helper stays
-    // at size + 12 (set by register_chs).
-    for (ch_idx, samples) in per_channel {
-        let idx = ch_idx as usize;
-        if idx >= state.gc_data[2].len() {
-            continue;
-        }
-        let mut tcs: Vec<i32> = samples.keys().copied().collect();
-        tcs.sort_unstable();
-        let acc = &mut state.gc_data[2][idx];
-        for tc in tcs {
-            if tc <= acc.last_timecode {
-                continue;
-            }
-            acc.last_timecode = tc;
-            acc.data.extend_from_slice(&tc.to_le_bytes());
-            acc.data.extend_from_slice(&samples[&tc].0);
+    let k = count / width;
+    for j in 0..k {
+        let t = start.wrapping_add((j as u32).wrapping_mul(acc.mms) as i32);
+        if t > acc.last_timecode {
+            acc.last_timecode = t;
+            let src = ((j + 1) % k) * width;
+            acc.data.extend_from_slice(&t.to_le_bytes());
+            acc.data.extend_from_slice(&group[src..src + width]);
         }
     }
 }
@@ -3031,26 +2900,26 @@ mod tests {
         ];
         let result = parse_xrk(&build_xrk_stream(&headers, &msgs), None).unwrap();
         assert_eq!(result.time_offset, 500);
+        // Times and values are AiM's DLL's on this stream (both builds,
+        // issue #196): Pot A's base V2 completes with its V3; Pot B's +4 V2
+        // is dropped (a V2 is pending) but completes the base V2's group.
         assert_eq!(
             f16_samples(&result, 2),
             [
-                (996, 11.0),
-                (998, 12.0),
-                (1000, 10.0),
-                (1002, 14.0),
-                (1004, 13.0)
+                (1000, 11.0),
+                (1002, 12.0),
+                (1004, 10.0),
+                (1006, 14.0),
+                (1008, 13.0)
             ]
         );
-        assert_eq!(
-            f16_samples(&result, 3),
-            [(996, 21.0), (1000, 20.0), (1002, 23.0), (1004, 22.0)]
-        );
+        assert_eq!(f16_samples(&result, 3), [(1000, 21.0), (1002, 20.0)]);
         assert_eq!(
             f16_samples(&result, 5),
-            [(996, 0.5), (998, 0.25), (1006, 1.0), (1008, 0.75)]
+            [(1000, 0.5), (1010, 0.25), (1020, 0.75)]
         );
-        assert_eq!(f16_samples(&result, 6), [(1016, -3.0), (1018, -2.0)]);
-        assert_eq!(f16_samples(&result, 7), [(1026, -1.25), (1028, -1.0)]);
+        assert_eq!(f16_samples(&result, 6), [(1020, -3.0), (1030, -2.0)]);
+        assert_eq!(f16_samples(&result, 7), [(1030, -1.25), (1040, -1.0)]);
     }
 
     #[test]
@@ -3081,22 +2950,19 @@ mod tests {
         ];
         let result = parse_xrk(&build_xrk_stream(&headers, &msgs), None).unwrap();
         assert_eq!(result.time_offset, 500);
-        assert_eq!(
-            f16_samples(&result, 3),
-            [(996, 21.0), (1000, 20.0), (1002, 23.0), (1004, 22.0)]
-        );
+        // AiM's DLL's times and values on this stream (both builds).
+        assert_eq!(f16_samples(&result, 3), [(1000, 21.0), (1002, 20.0)]);
         assert_eq!(
             f16_samples(&result, 5),
-            [(996, 0.5), (998, 0.25), (1006, 1.0), (1008, 0.75)]
+            [(1000, 0.5), (1010, 0.25), (1020, 0.75)]
         );
-        assert_eq!(f16_samples(&result, 7), [(1026, -1.25), (1028, -1.0)]);
-        // float16 7.0 and 8.0 read as int16; AiM's 2026 DLL returns 18432
-        // then 18176 for this layout.
+        assert_eq!(f16_samples(&result, 7), [(1030, -1.25), (1040, -1.0)]);
+        // float16 7.0 and 8.0 read as int16.
         assert!(matches!(
             result.channel_data[&8].values,
             ChannelValues::Int16(_)
         ));
-        assert_eq!(timed_values(&result, 8), [(1036, 18432.0), (1038, 18176.0)]);
+        assert_eq!(timed_values(&result, 8), [(1040, 18432.0), (1050, 18176.0)]);
     }
 
     fn make_v2_raw(channel_field: u16, timecode: i32, payload: [u8; 4]) -> Vec<u8> {
@@ -3134,11 +3000,12 @@ mod tests {
 
     #[test]
     fn test_v2v3_payload_is_split_by_the_channel_sample_size() {
-        // A V2 holds 4 // z samples of the channel's own size z, newest
-        // first (s1 .. s(n-1), s0 in time order); a V3 holds 2 // z. The
-        // orphan values, and the first six uint8-pair values, are AiM's 2026
-        // DLL's on the same layout (issue #195); the timecodes follow the
-        // slot table (spec/xrk_format.py:expansion_sample_slots).
+        // A group (a V2's 4 bytes, then a pending V3's 2) holds count / z
+        // samples of the channel's own size z, s1 .. s(k-1), s0 in time
+        // order, the channel's period apart from the V2 timecode; none when
+        // count is not a multiple of z. Every time and value below is AiM's
+        // DLL's on this stream (both builds, issues #195 and #196); the DLL
+        // rounds int32 values to float32, libxrk keeps them exact.
         let (clock_chs, clock_sample) = clock();
         let headers = [
             clock_chs,
@@ -3182,21 +3049,21 @@ mod tests {
         assert_eq!(
             timed_values(&result, 2),
             [
-                (1496, 18.0),
-                (1498, 19.0),
-                (1500, 20.0),
-                (1502, 17.0),
-                (1536, 34.0),
-                (1538, 35.0),
-                (1540, 36.0),
-                (1542, 33.0)
+                (1500, 18.0),
+                (1510, 19.0),
+                (1520, 20.0),
+                (1530, 17.0),
+                (1540, 34.0),
+                (1550, 35.0),
+                (1560, 36.0),
+                (1570, 33.0)
             ]
         );
         let o16 = [
-            (1596, 5139.0),
-            (1598, 4625.0),
-            (1636, 9251.0),
-            (1638, 8737.0),
+            (1600, 5139.0),
+            (1610, 4625.0),
+            (1640, 9251.0),
+            (1650, 8737.0),
         ];
         assert!(matches!(
             result.channel_data[&3].values,
@@ -3215,62 +3082,95 @@ mod tests {
         ));
         assert_eq!(
             timed_values(&result, 5),
-            [(1796, 336794129.0), (1836, 606282273.0)]
+            [(1800, 336794129.0), (1840, 606282273.0)]
         );
         let f32_of = |b: [u8; 4]| f32::from_le_bytes(b) as f64;
         assert_eq!(
             timed_values(&result, 6),
             [
-                (1896, f32_of([0x11, 0x12, 0x13, 0x14])),
-                (1936, f32_of([0x21, 0x22, 0x23, 0x24]))
+                (1900, f32_of([0x11, 0x12, 0x13, 0x14])),
+                (1940, f32_of([0x21, 0x22, 0x23, 0x24]))
             ]
         );
         let f16_of = |bits: u16| half::f16::from_bits(bits).to_f64();
         assert_eq!(
             timed_values(&result, 7),
             [
-                (1996, f16_of(0x1413)),
-                (1998, f16_of(0x1211)),
-                (2036, f16_of(0x2423)),
-                (2038, f16_of(0x2221))
+                (2000, f16_of(0x1413)),
+                (2010, f16_of(0x1211)),
+                (2040, f16_of(0x2423)),
+                (2050, f16_of(0x2221))
             ]
         );
-        // uint8 pair (n = 4, m = 2).
+        // uint8 pair: base V2 + V3 (6 samples), then the +4 V2's group,
+        // whose first three samples are not later than the last kept one.
         assert_eq!(
             timed_values(&result, 8),
             [
-                (996, 2.0),
-                (998, 3.0),
-                (1000, 4.0),
-                (1002, 5.0),
-                (1004, 6.0),
-                (1006, 1.0),
-                (1008, 15.0),
-                (1010, 16.0),
-                (1012, 11.0),
-                (1014, 12.0),
-                (1016, 13.0)
+                (1000, 2.0),
+                (1002, 3.0),
+                (1004, 4.0),
+                (1006, 5.0),
+                (1008, 6.0),
+                (1010, 1.0),
+                (1012, 7.0)
             ]
         );
-        // int16 pair (n = 2, m = 1): the 2-byte placement. The first five
-        // values are AiM's 2026 DLL's.
+        // int16 pair: V2 word 1, V3, V2 word 0, then the +4 V2's group.
         assert_eq!(
             timed_values(&result, 9),
             [
-                (1096, 1027.0),
-                (1098, 1541.0),
-                (1100, 513.0),
-                (1102, 2569.0),
-                (1104, 2055.0),
-                (1106, 4111.0),
-                (1108, 3083.0),
-                (1110, 3597.0)
+                (1100, 1027.0),
+                (1102, 1541.0),
+                (1104, 513.0),
+                (1106, 2569.0),
+                (1108, 2055.0)
             ]
         );
-        // int32 pair (n = 1, m = 0): one sample per V2 at tc - 4; no V3 sample.
+        // int32 pair: a group with a V3 is 6 bytes, no whole int32 sample;
+        // the +4 V2's own group is one sample.
+        assert_eq!(timed_values(&result, 10), [(1206, 168364039.0)]);
+    }
+
+    #[test]
+    fn test_v1_and_v2_share_one_accumulator_in_file_order() {
+        // A V1 and V2 messages on one channel (10 ms) go through one
+        // strictly-increasing filter in file order. AiM's DLL returns
+        // exactly these (time, value) pairs on this stream (both builds).
+        let (clock_chs, clock_sample) = clock();
+        let headers = [
+            clock_chs,
+            make_expansion_chs_sized(2, "Mixed", 4, 2, 10_000, 7, 2),
+        ];
+        let v1 = |t: i32, v: i16| make_c_message_raw(0, (2 << 3) | 4, 0x84, 6, t, &v.to_le_bytes());
+        let v2 = |t: i32, w0: i16, w1: i16| {
+            let mut payload = [0u8; 4];
+            payload[..2].copy_from_slice(&w0.to_le_bytes());
+            payload[2..].copy_from_slice(&w1.to_le_bytes());
+            make_v2_raw(0x1014, t, payload)
+        };
+        let msgs = [
+            clock_sample,
+            v1(1000, 1),
+            v2(1000, 10, 11),
+            v2(1020, 20, 21),
+            v1(1025, 2),
+            v1(1060, 3),
+            v2(1050, 30, 31),
+            v2(1070, 40, 41),
+        ];
+        let result = parse_xrk(&build_xrk_stream(&headers, &msgs), None).unwrap();
         assert_eq!(
-            timed_values(&result, 10),
-            [(1196, 67305985.0), (1202, 168364039.0), (1206, 269422093.0)]
+            timed_values(&result, 2),
+            [
+                (1000, 1.0),
+                (1010, 10.0),
+                (1020, 21.0),
+                (1030, 20.0),
+                (1060, 3.0),
+                (1070, 41.0),
+                (1080, 40.0)
+            ]
         );
     }
 }

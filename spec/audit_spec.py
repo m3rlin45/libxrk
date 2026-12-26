@@ -1,21 +1,12 @@
 """Project Construct results onto the public LogFile representation for an audit."""
 
-from collections import defaultdict
-from hashlib import sha256
 from pathlib import Path
 
-import numpy as np
 import pyarrow as pa
 
 from libxrk import GPS_CHANNEL_NAMES, ChannelMetadata, LogFile
 from libxrk._aim_xrk_rs import process_gps
-from spec.xrk_format import (
-    LOGGER_MODELS,
-    decode_channel_values,
-    expansion_sample_slots,
-    expansion_samples,
-    parse_xrk_file,
-)
+from spec.xrk_format import LOGGER_MODELS, parse_xrk_file
 
 
 _SESSION_STRINGS = {
@@ -115,85 +106,13 @@ def _spec_metadata(parsed, names, exposed):
     return metadata
 
 
-def _expansion_streams(parsed):
-    """Project documented V1/V2/V3 priorities from Construct's resolved messages.
-
-    The Construct sample accessors currently omit V2/V3. The wire rules also
-    exercised in TestIssue68SpecVsBackends reconstruct the rows from each
-    resolved message; keep the original bytes for the bulk decoder.
-    """
-    mapping = parsed.expansion_channel_map
-    if not mapping:
-        return {}
-    indices = set(mapping.values())
-    paired = {index for field, index in mapping.items() if mapping.get(field ^ 4) == index}
-    rows: dict[int, dict[int, tuple[bytes, int]]] = defaultdict(dict)
-
-    def insert(index, timestamp, sample, priority):
-        store = rows[index]
-        current = store.get(timestamp)
-        if current is None or current[1] < priority:
-            store[timestamp] = (sample, priority)
-
-    for message in parsed.messages:
-        if message.msg_type != "c":
-            continue
-        record = message.parsed
-        index = record["channel_index"]
-        if index not in indices:
-            continue
-        timestamp, data = record["timecode"], record["data"]
-        width = parsed.channel_sizes[index]
-        variant = record["variant"]
-        if variant == "V1":
-            insert(index, timestamp, data[:width], 3)
-            continue
-        if variant == "V3" and timestamp < 0:
-            continue
-        samples = expansion_samples(variant, data, width)
-        if variant == "V2" and index not in paired:
-            # Orphan: in time order, 2 ms apart ending at the timecode, priority 3
-            # (V2[0]@tc, V2[1]@tc-2 for 2-byte samples): a constant shift from the
-            # readers' placement, which the comparison aligns.
-            offsets, priority = [-2 * (len(samples) - 1 - j) for j in range(len(samples))], 3
-        else:
-            base_side = not record["channel_field"] & 4
-            offsets, priority = expansion_sample_slots(variant, base_side, width)
-        for offset, sample in zip(offsets, samples):
-            insert(index, timestamp + offset, sample, priority)
-    return rows
-
-
-def normalize_spec(parsed, path: str | Path, expansion_details=None, gps_input=None) -> LogFile:
-    """Use Construct streams and documented expansion rules, then finish GPS."""
+def normalize_spec(parsed, path: str | Path, gps_input=None) -> LogFile:
+    """Use the Construct streams (V2/V3 expansion channels included), then finish GPS."""
     names = parsed.channel_display_names(GPS_CHANNEL_NAMES if parsed.gps_payloads else ())
     times = parsed.channel_timecodes()
     values = parsed.channel_values()
     if gps_input is None:
         gps_input = parsed.gps_input()
-    for index, rows in _expansion_streams(parsed).items():
-        timestamps = sorted(rows)
-        definition = parsed.channels[index]
-        samples = decode_channel_values(
-            b"".join(rows[timestamp][0] for timestamp in timestamps),
-            definition,
-            parsed.channel_sizes[index],
-        )
-        if samples is None:
-            continue
-        if expansion_details is not None:
-            stock = values.get(index)
-            projection = {
-                "stock_accessor_rows": len(stock) if stock is not None else 0,
-                "projected_rows": len(samples),
-                "overrode_stock_rows": stock is not None,
-            }
-            if stock is not None:
-                projection["stock_value_sha256"] = sha256(stock.tobytes()).hexdigest()
-                projection["stock_timecode_sha256"] = sha256(times[index].tobytes()).hexdigest()
-            expansion_details[names[index]] = projection
-        times[index] = np.array(timestamps, dtype=np.int64) - gps_input["time_offset"]
-        values[index] = samples
 
     channels = {}
     exposed = set()

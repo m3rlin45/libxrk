@@ -60,13 +60,22 @@ def main():
         sys.exit(1)
 
     try:
-        target = None
+        names = []
         for ch in range(dll.get_channels_count(idx)):
             name_bytes = dll.get_channel_name(idx, ch)
-            name = name_bytes.decode("latin-1") if name_bytes else ""
-            if name == channel_name:
-                target = ch
-                break
+            names.append(name_bytes.decode("latin-1") if name_bytes else "")
+        target = names.index(channel_name) if channel_name in names else None
+        if target is None:
+            # The 2026 DLL spells "LR_Shock_Pot" as "LR Shock Pot" and may
+            # append " (not logged)": accept a unique such alias.
+            wanted = channel_name.replace("_", " ")
+            aliases = [
+                ch
+                for ch, name in enumerate(names)
+                if name.replace("_", " ") in (wanted, wanted + " (not logged)")
+            ]
+            if len(aliases) == 1:
+                target = aliases[0]
         if target is None:
             print(json.dumps({"error": "Channel not found: %s" % channel_name}))
             sys.exit(1)
