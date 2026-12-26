@@ -53,12 +53,14 @@ repl:
 # Build Rust extension module (release)
 rust-build:
     #!/usr/bin/env bash
-    source $HOME/.cargo/env && uv run maturin develop --release
+    if [ -f "$HOME/.cargo/env" ]; then source "$HOME/.cargo/env"; fi
+    uv run maturin develop --release
 
 # Build Rust extension module (debug, faster compile)
 rust-build-debug:
     #!/usr/bin/env bash
-    source $HOME/.cargo/env && uv run maturin develop
+    if [ -f "$HOME/.cargo/env" ]; then source "$HOME/.cargo/env"; fi
+    uv run maturin develop
 
 # Build the C ABI library for non-Python consumers
 # (target/release/libxrk_ffi.so, libxrk_ffi.dylib or xrk_ffi.dll)
@@ -136,7 +138,7 @@ build-all:
     #!/usr/bin/env bash
     set -euo pipefail
     rm -rf dist/
-    source $HOME/.cargo/env
+    if [ -f "$HOME/.cargo/env" ]; then source "$HOME/.cargo/env"; fi
     uv build
     just pyodide-build
     ls -la dist/
