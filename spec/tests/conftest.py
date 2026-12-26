@@ -1,6 +1,7 @@
 """Shared fixtures and path constants for spec tests."""
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -282,12 +283,35 @@ def parsed_and_dll(request, sfj_parsed, sfj_dll, file_86_parsed, file_86_dll):
     return file_86_parsed, file_86_dll
 
 
+def _selected_path(variable, default):
+    """The path in environment variable `variable`, or `default` when it is unset.
+
+    A path named by the variable must exist: a mistyped one fails the DLL
+    tests instead of skipping them.
+    """
+    value = os.environ.get(variable)
+    if not value:
+        return default
+    path = Path(value)
+    if not path.exists():
+        raise RuntimeError(f"{variable}={value!r} does not exist")
+    return path
+
+
+def _dll_path():
+    """The AIM DLL the spec tests call: `LIBXRK_AIM_DLL`, or the 2018 DLL in the repo."""
+    return _selected_path("LIBXRK_AIM_DLL", REFERENCE_DLL_DIR / "MatLabXRK-2017-64-ReleaseU.dll")
+
+
+def _wine_path():
+    """The Wine binary (or a wrapper of it) that runs the DLL: `LIBXRK_WINE`, or wine64."""
+    return _selected_path("LIBXRK_WINE", Path("/usr/lib/wine/wine64"))
+
+
 def _dll_available():
     """Check if Wine and the AIM DLL are available."""
-    dll_path = REFERENCE_DLL_DIR / "MatLabXRK-2017-64-ReleaseU.dll"
-    wine_path = Path("/usr/lib/wine/wine64")
     python_path = REFERENCE_DLL_DIR / ".setup" / "python-embed" / "python.exe"
-    return dll_path.exists() and wine_path.exists() and python_path.exists()
+    return _dll_path().exists() and _wine_path().exists() and python_path.exists()
 
 
 def _run_dll_script(script, xrk_path, *args, timeout=600):
@@ -307,6 +331,9 @@ def _run_dll_script(script, xrk_path, *args, timeout=600):
     path under `tests/test_data/`. A file lock keeps Wine processes from
     running concurrently (xdist-safe).
 
+    Wine is `_wine_path()` (`LIBXRK_WINE`), and `WINEPREFIX` is passed on
+    when it is set; callers pass `_dll_arg()` for the DLL (`LIBXRK_AIM_DLL`).
+
     Args:
         script: File name of the script in `tests/reference_dll/`.
         xrk_path: The XRK/XRZ file to read; it is only copied.
@@ -322,7 +349,7 @@ def _run_dll_script(script, xrk_path, *args, timeout=600):
     import filelock
 
     xrk_path = Path(xrk_path)
-    wine_path = "/usr/lib/wine/wine64"
+    wine_path = str(_wine_path())
     python_path = str(REFERENCE_DLL_DIR / ".setup" / "python-embed" / "python.exe")
     script_path = "Z:" + str((REFERENCE_DLL_DIR / script).resolve())
     env = {
@@ -331,6 +358,8 @@ def _run_dll_script(script, xrk_path, *args, timeout=600):
         "HOME": str(Path.home()),
         "PATH": "/usr/bin:/bin",
     }
+    if os.environ.get("WINEPREFIX"):
+        env["WINEPREFIX"] = os.environ["WINEPREFIX"]
     lock = filelock.FileLock(Path(__file__).parent / ".wine_extract.lock")
     with tempfile.TemporaryDirectory(prefix="libxrk-dll-") as tmp:
         scratch = Path(tmp) / f"input{xrk_path.suffix}"
@@ -357,13 +386,18 @@ def _run_dll_script(script, xrk_path, *args, timeout=600):
     return data
 
 
+def _dll_arg():
+    """`_dll_path()` as the Wine path the `wine_*.py` scripts take."""
+    return "Z:" + str(_dll_path().resolve())
+
+
 def _dll_extract(xrk_path):
     """Extract channel data from the official AIM DLL via Wine.
 
     Returns a dict with 'channels' (list of {name, units, sample_count, ...}),
     'laps', 'metadata' and 'file' (`xrk_path`, not the scratch copy the DLL read).
     """
-    data = _run_dll_script("wine_full_extract.py", xrk_path, timeout=120)
+    data = _run_dll_script("wine_full_extract.py", xrk_path, _dll_arg(), timeout=120)
     data["file"] = str(xrk_path)
     return data
 
@@ -375,8 +409,7 @@ def _dll_extract_gps(xrk_path):
     GPS lives behind get_GPS_channel_* / get_GPS_raw_channel_*. Returns
     {"gps": [...], "gps_raw": [...]} with times in seconds.
     """
-    dll_path = "Z:" + str((REFERENCE_DLL_DIR / "MatLabXRK-2017-64-ReleaseU.dll").resolve())
-    return _run_dll_script("wine_gps_extract.py", xrk_path, dll_path)
+    return _run_dll_script("wine_gps_extract.py", xrk_path, _dll_arg())
 
 
 def _dll_channel_samples(xrk_path, channel_name):
@@ -384,7 +417,7 @@ def _dll_channel_samples(xrk_path, channel_name):
 
     Returns {"t_ms": [...], "v": [...]} with times in milliseconds.
     """
-    return _run_dll_script("wine_all_samples.py", xrk_path, channel_name)
+    return _run_dll_script("wine_all_samples.py", xrk_path, channel_name, _dll_arg())
 
 
 @pytest.fixture(scope="session")

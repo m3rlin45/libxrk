@@ -9,7 +9,13 @@ import pyarrow as pa
 
 from libxrk import GPS_CHANNEL_NAMES, ChannelMetadata, LogFile
 from libxrk._aim_xrk_rs import process_gps
-from spec.xrk_format import LOGGER_MODELS, decode_channel_values, parse_xrk_file
+from spec.xrk_format import (
+    LOGGER_MODELS,
+    decode_channel_values,
+    expansion_sample_slots,
+    expansion_samples,
+    parse_xrk_file,
+)
 
 
 _SESSION_STRINGS = {
@@ -137,17 +143,24 @@ def _expansion_streams(parsed):
         if index not in indices:
             continue
         timestamp, data = record["timecode"], record["data"]
-        match record["variant"]:
-            case "V1":
-                insert(index, timestamp, data[:2], 3)
-            case "V2" if index in paired and record["channel_field"] & 4:
-                insert(index, timestamp - 2, data[:2], 1)
-                insert(index, timestamp - 4, data[2:], 1)
-            case "V2":
-                insert(index, timestamp, data[:2], 3)
-                insert(index, timestamp - (4 if index in paired else 2), data[2:], 3)
-            case "V3" if timestamp >= 0:
-                insert(index, timestamp, data, 2)
+        width = parsed.channel_sizes[index]
+        variant = record["variant"]
+        if variant == "V1":
+            insert(index, timestamp, data[:width], 3)
+            continue
+        if variant == "V3" and timestamp < 0:
+            continue
+        samples = expansion_samples(variant, data, width)
+        if variant == "V2" and index not in paired:
+            # Orphan: in time order, 2 ms apart ending at the timecode, priority 3
+            # (V2[0]@tc, V2[1]@tc-2 for 2-byte samples): a constant shift from the
+            # readers' placement, which the comparison aligns.
+            offsets, priority = [-2 * (len(samples) - 1 - j) for j in range(len(samples))], 3
+        else:
+            base_side = not record["channel_field"] & 4
+            offsets, priority = expansion_sample_slots(variant, base_side, width)
+        for offset, sample in zip(offsets, samples):
+            insert(index, timestamp + offset, sample, priority)
     return rows
 
 
@@ -164,7 +177,7 @@ def normalize_spec(parsed, path: str | Path, expansion_details=None, gps_input=N
         samples = decode_channel_values(
             b"".join(rows[timestamp][0] for timestamp in timestamps),
             definition,
-            2,
+            parsed.channel_sizes[index],
         )
         if samples is None:
             continue

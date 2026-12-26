@@ -281,7 +281,8 @@ Each 64-byte record:
 Three variants coexist. The `(unk1, unk4)` pair at offsets [2] and [6] acts
 as a variant tag; `unk3` at [5] is `0x84` in all known variants. See also
 `scripts/investigate_missing_data/c_variant_scanner.py` for the RE that
-established the channel_field mapping and timing rules.
+established the timing rules (its channel_field mapping was positional and
+is superseded by the rule below, issue #195).
 
 | Variant | `unk1` | `unk4` | Total size | Payload           | Timecode source               |
 |---------|:------:|:------:|:----------:|-------------------|-------------------------------|
@@ -294,10 +295,58 @@ established the channel_field mapping and timing rules.
 **V1** uses `channel_index = channel_field >> 3`, with the low 3 bits always
 equal to 0x4.
 
-**V2 and V3** do not follow the V1 rule (observed `channel_field` values
-for V2/V3 exceed the valid CHS index range and the low 3 bits vary). The
-mapping is resolved empirically against CHS at post-parse time — see
-`spec.xrk_format._resolve_c_variants` and issue #68:
+**V2 and V3** carry bits above the index (`0x1` in the top nibble on
+every observed logger, e.g. `0x12ac`), and the low 3 bits are `0` or `4`
+(base or +4 side of a pair, below), so `>> 3` alone does not give the
+index. The low 12 bits do: a V2/V3 field encodes CHS index
+`(channel_field & 0x0FFF) >> 3` (`spec.xrk_format.expansion_channel_index`,
+issue #195). The field resolves to that index if a CHS with that index
+exists; there is no other condition (not the decoder, the sample size,
+`source_channel_id`, `hardware_ref` or sample period). A field with no
+CHS is unresolved: its messages keep `channel_index = -1`, their samples
+are dropped, and no other field moves onto a different channel because of
+it.
+
+A resolved field's payload holds samples of the channel's own size z
+(`CHS.data_size`) and encoding, decoded with the channel's decoder like
+any other sample of the channel (`spec.xrk_format.expansion_samples`): a
+V2 (4 payload bytes) holds n = 4 // z samples s0 .. s(n-1), a V3 (2 bytes)
+m = 2 // z. n or m of 0 means the message carries no sample for the
+channel (a V3 on a 4-byte channel, anything on an 8-byte channel). In time
+order a V2's first sample is its newest (s1, ..., s(n-1), s0); a V3's are
+in payload order. Every observed logger uses float16 (z = 2: n = 2, m = 1).
+
+AiM's 2026 DLL (hand-built streams) confirms: resolution with no condition
+beyond the CHS existing; n, m and the decode for uint8, int16, uint16,
+int32 and float32 channels (it returns int32 values rounded to float32,
+libxrk keeps them exact); the in-message order for V2 on orphan fields with
+z = 1, 2 and 4; and the order of the first cycle of a 1-byte pair. The
+timecodes below are libxrk's (the DLL spaces samples by the channel's
+period, with no 4 ms offset: #196), and later cycles of 1- and 4-byte
+pairs have not been compared with the DLL.
+
+On the issue68 and issue84 loggers:
+
+| `channel_field`      | `(f & 0x0fff) >> 3` | CHS name     | source ID |
+|----------------------|--------------------:|--------------|----------:|
+| `0x1290` / `0x1294`  | 82                  | LR_Shock_Pot | 2         |
+| `0x1298` / `0x129c`  | 83                  | RR_Shock_Pot | 3         |
+| `0x12ac`             | 85                  | LateralAcc   | 21        |
+| `0x12b4`             | 86                  | InlineAcc    | 20        |
+| `0x12bc`             | 87                  | VerticalAc   | 22        |
+| `0x12e8` / `0x12ec`  | 93                  | LF_Shock_Pot | 2         |
+| `0x12f0` / `0x12f4`  | 94                  | RF_Shock_Pot | 3         |
+
+AiM's DLL returns the values of `0x12ac` as LateralAcc and those of
+`0x12b4` as InlineAcc, every ordered value on both fixtures. An earlier
+rule assigned fields to CHS channels by position (fields in ascending order
+against `decoder_type=20`, `source_type=1`, `hardware_id ≠ 0` channels
+sorted by `(hardware_ref, source_channel_id)` and split by sample period);
+the source IDs 21, 20, 22 made it swap LateralAcc and InlineAcc (#195).
+
+Which fields are read at all, and how V3 timecodes are anchored, depends on
+how the observed fields group (`spec.xrk_format._resolve_c_variants`,
+issue #68):
 
 - V2/V3 `channel_field` values in the observed corpus form **pairs**
   `(base, base+4)` where `base & 0xF ∈ {0, 8}`. Each pair represents one
@@ -306,15 +355,14 @@ mapping is resolved empirically against CHS at post-parse time — see
 - **Orphan** channel_fields appear only on V2 messages with no paired
   partner. Each orphan is one logical channel (typically a 100Hz
   accelerometer).
-- Pairs and orphans are assigned to CHS channels (`decoder_type=20`,
-  `source_type=1`, `hardware_id ≠ 0`) in sorted order of
-  `(hardware_ref, source_channel_id)`, partitioned by sample period:
-  `mms ≤ 5` → paired candidates, `5 < mms ≤ 15` → orphan candidates.
+- Each field of a pair or orphan resolves by the rule above; the two
+  fields of a pair encode the same index.
 
 ### V2 payload layout
 
-Bytes [11:13] and [13:15] each encode an fp16 sample of the same logical
-channel. The sample timestamps depend on which side of the pair the
+For a channel with 2-byte samples (fp16 on every observed logger), bytes
+[11:13] and [13:15] each encode one sample of the same logical channel.
+The sample timestamps depend on which side of the pair the
 `channel_field` is on:
 
 | `channel_field` side | bytes [11:13] (V2[0]) sample tc | bytes [13:15] (V2[1]) sample tc |
@@ -332,10 +380,27 @@ On the very first V2 message on a `channel_field`, bytes [13:15] may
 contain a stale pre-roll value not reflected in DLL output — this is a
 sub-percent boundary effect, not a decode bug.
 
+**Any sample size** (`spec.xrk_format.expansion_sample_slots`, the table
+the readers apply; it reduces to the 2-byte rows above, except the
+provisional orphan row, which no reader uses: orphan fields are on the +4
+side). With n = 4 // z, m = 2 // z, step = 2 ms and j counting a message's
+samples in time order from 0:
+
+| Message | Samples in time order | Timecode of sample j | Priority |
+|---------|-----------------------|----------------------|:--------:|
+| V2, +4 side (orphans included) | s1 … s(n−1), s0 | `tc − 4 + 2j` | 1 |
+| V2, base side | s1 … s(n−1), then s0 | `tc − 4 + 2j` (j ≤ n − 2); s0 at `tc − 4 + 2(n − 1 + m)` | 3 |
+| V3 | s0 … s(m−1) | `anchor + 2j` | 2 |
+
+The V3 anchor is `last_V2(base).tc − 4 + 2(n − 1)` when the base V2 is the
+more recent, else `last_V2(+4).tc + 2(n − 1)`. For a 1-byte channel the
+first cycle of a pair (base V2, V3, +4 V2) comes out in the DLL's order;
+everything else about 1- and 4-byte channels' timecodes is unverified.
+
 ### V3 payload layout
 
-Bytes [7:9] encode one fp16 sample of the logical channel carried by the
-same `channel_field`. V3 always appears on the `+4` side of a pair and
+Bytes [7:9] encode m = 2 // z samples (one fp16 sample on every observed
+logger) of the logical channel carried by the same `channel_field`. V3 always appears on the `+4` side of a pair and
 is absent on orphan channel_fields. Its timecode is synthesized
 post-parse by `_resolve_c_variants` as follows (per-pair, in file order):
 
@@ -344,6 +409,9 @@ post-parse by `_resolve_c_variants` as follows (per-pair, in file order):
   latest V2(base).tc).
 - Otherwise (most recent was on `+4`):
   `V3.tc = last_V2(+4).tc + mms`.
+
+(For 2-byte samples; `expansion_v3_anchor` with step = mms in general. The
+spec uses the channel period mms here where the backends use 2 ms.)
 
 This branching rule handles 11ms "long" cycles (occasional cycle-boundary
 drift in the logger clock) where a single rule would produce tcs

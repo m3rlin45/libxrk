@@ -44,9 +44,11 @@ def channel(
     short_name: bytes = b"Test",
     hardware_id: int = 0,
     hardware_ref: int = 0,
+    source_id: int | None = None,
 ) -> bytes:
     payload = bytearray(112)
-    struct.pack_into("<H2xHHI", payload, 0, index, hardware_id, index, hardware_ref)
+    source = index if source_id is None else source_id
+    struct.pack_into("<H2xHHI", payload, 0, index, hardware_id, source, hardware_ref)
     payload[12] = unit
     payload[16] = 1  # internal source type
     payload[20] = decoder
@@ -221,6 +223,11 @@ def name_collision() -> bytes:
 
 
 def expansion_cases() -> bytes:
+    """V2/V3 anchoring and placement on one pair (Pot) and one orphan (Accel).
+
+    A V2/V3 channel_field encodes its CHS index as (field & 0x0FFF) >> 3
+    (issue #195): 0x1000/0x1004 -> 0 Pot, 0x100C -> 1 Accel.
+    """
     return b"".join(
         (
             config(
@@ -228,16 +235,160 @@ def expansion_cases() -> bytes:
                 channel(1, "Accel", 20, 2, hardware_id=1, hardware_ref=2),
                 channel(2, "Legacy", 20, 2),
             ),
-            expansion(0x104, 3, 0, 99),  # V3 before its first anchor
-            expansion(0x100, 2, 1000, 1, 2),
-            expansion(0x104, 3, 0, 3),  # prior base anchor
-            expansion(0x104, 2, 1007, 4, 5),
-            expansion(0x104, 3, 0, 6),  # prior plus4 anchor
-            expansion(0x101, 2, 1010, 7, 8),  # orphan V2 accelerometer
-            expansion(0x100, 2, 1011, 9, 10),  # 11ms cycle
+            expansion(0x1004, 3, 0, 99),  # V3 before its first anchor
+            expansion(0x1000, 2, 1000, 1, 2),
+            expansion(0x1004, 3, 0, 3),  # prior base anchor
+            expansion(0x1004, 2, 1007, 4, 5),
+            expansion(0x1004, 3, 0, 6),  # prior plus4 anchor
+            expansion(0x100C, 2, 1010, 7, 8),  # orphan V2 accelerometer
+            expansion(0x1000, 2, 1011, 9, 10),  # 11ms cycle
             expansion(20, 1, 1011, 11),
         )
     )
+
+
+def _expansion_device(*definitions: bytes) -> bytes:
+    """A configuration with one non-expansion channel and its first sample.
+
+    The (S sample at 500 ms is the earliest timecode in the stream, so every
+    reader's session clock starts there whatever happens to the (c fields.
+    """
+    return config(channel(0, "Clock", 4, 2), *definitions) + sample(500, 0, b"\x01\x00")
+
+
+def _pot(index: int, name: str, source_id: int) -> bytes:
+    period = 2000  # 500 Hz, the shock-pot rate
+    return channel(
+        index, name, 20, 2, period_us=period, hardware_id=1, hardware_ref=7, source_id=source_id
+    )
+
+
+def _accel(index: int, name: str, source_id: int, decoder: int = 20) -> bytes:
+    return channel(index, name, decoder, 2, hardware_id=1, hardware_ref=9, source_id=source_id)
+
+
+def expansion_reordered_ids() -> bytes:
+    """Two expansion devices whose source channel IDs run against CHS order.
+
+    A V2/V3 channel_field encodes its CHS index as (field & 0x0FFF) >> 3
+    (issue #195): 0x1010/0x1014 -> 2, 0x1018/0x101C -> 3, 0x102C -> 5,
+    0x1034 -> 6, 0x103C -> 7. Both pots share hardware_ref 7 and the three
+    accelerometers hardware_ref 9, and on each device the first two channels
+    have their source IDs reversed (as LateralAcc 21 / InlineAcc 20 on the
+    issue68 logger), so sorting by (hardware_ref, source ID) swaps them.
+    """
+    return b"".join(
+        (
+            _expansion_device(
+                _pot(2, "Pot A", 31),
+                _pot(3, "Pot B", 30),
+                _accel(5, "Lateral", 21),
+                _accel(6, "Inline", 20),
+                _accel(7, "Vertical", 22),
+            ),
+            expansion(0x1010, 2, 1000, 10, 11),  # Pot A base: 10 @1000, 11 @996
+            expansion(0x1018, 2, 1000, 20, 21),  # Pot B base: 20 @1000, 21 @996
+            expansion(0x102C, 2, 1000, 0.25, 0.5),  # Lateral: 0.25 @998, 0.5 @996
+            expansion(0x1014, 3, 0, 12),  # Pot A V3 after its base: 12 @998
+            expansion(0x1014, 2, 1006, 13, 14),  # Pot A +4: 13 @1004, 14 @1002
+            expansion(0x101C, 2, 1006, 22, 23),  # Pot B +4: 22 @1004, 23 @1002
+            expansion(0x102C, 2, 1010, 0.75, 1.0),  # Lateral: 0.75 @1008, 1.0 @1006
+            expansion(0x1034, 2, 1020, -2, -3),  # Inline: -2 @1018, -3 @1016
+            expansion(0x103C, 2, 1030, -1, -1.25),  # Vertical: -1 @1028, -1.25 @1026
+        )
+    )
+
+
+def expansion_missing_chs() -> bytes:
+    """channel_fields whose encoded index has no CHS.
+
+    0x1010/0x1014 (index 2) and 0x1034 (index 6) have no CHS. Their samples
+    are dropped, and the fields beside them (Pot B, Lateral, Vertical,
+    Counter) keep their own channels instead of moving up into the gaps.
+    0x1044 (index 8) is an int16 channel, whose payload is read as int16.
+    """
+    return b"".join(
+        (
+            _expansion_device(
+                _pot(3, "Pot B", 30),
+                _accel(5, "Lateral", 21),
+                _accel(7, "Vertical", 22),
+                _accel(8, "Counter", 23, decoder=4),
+            ),
+            expansion(0x1010, 2, 1000, 90, 91),  # index 2: no CHS
+            expansion(0x1018, 2, 1000, 20, 21),
+            expansion(0x102C, 2, 1000, 0.25, 0.5),
+            expansion(0x1014, 3, 0, 92),  # index 2: no CHS
+            expansion(0x1014, 2, 1006, 93, 94),  # index 2: no CHS
+            expansion(0x101C, 2, 1006, 22, 23),
+            expansion(0x102C, 2, 1010, 0.75, 1.0),
+            expansion(0x1034, 2, 1020, -2, -3),  # index 6: no CHS
+            expansion(0x103C, 2, 1030, -1, -1.25),
+            expansion(0x1044, 2, 1040, 7, 8),  # index 8: int16 CHS, 18176 @1038, 18432 @1036
+        )
+    )
+
+
+def _raw_v2(field: int, t: int, payload: bytes) -> bytes:
+    return b"(c\x00" + struct.pack("<HBBi", field, 0x84, 8, t) + payload + b")"
+
+
+def _raw_v3(field: int, payload: bytes) -> bytes:
+    return b"(c\x01" + struct.pack("<H", field) + b"\x84\x02" + payload + b")"
+
+
+# Orphan channels of expansion_sample_sizes: (index, name, decoder, sample size).
+SAMPLE_SIZE_ORPHANS = (
+    (2, "O8", 13, 1),  # uint8
+    (3, "O16", 4, 2),  # int16
+    (4, "OU16", 1, 2),  # uint16
+    (5, "O32", 0, 4),  # int32
+    (6, "OF32", 6, 4),  # float32
+    (7, "OF16", 20, 2),  # float16
+)
+# Paired channels: (index, name, decoder, sample size).
+SAMPLE_SIZE_PAIRS = (
+    (8, "P8", 13, 1),  # uint8
+    (9, "P16", 4, 2),  # int16
+    (10, "P32", 0, 4),  # int32: its V3s carry no sample
+)
+
+
+def expansion_sample_sizes() -> bytes:
+    """V2/V3 messages on channels whose samples are 1, 2 or 4 bytes.
+
+    A V2/V3 payload holds samples of its channel's own size, decoded with
+    the channel's decoder (spec.xrk_format.expansion_samples). Each orphan
+    channel (10 ms, +4-side field) gets two V2s, payloads 11 12 13 14 and
+    21 22 23 24 (hex), 40 ms apart from 1500 + 100 * k. Each pair (2 ms)
+    gets, from 1000 + 100 * k: V2 base 01 02 03 04, V3 05 06, V2 +4 at +6 ms
+    07 08 09 0a, V3 0b 0c, V2 base at +10 ms 0d 0e 0f 10. These are the
+    layouts run through AiM's 2026 DLL for issue #195.
+    """
+    msgs = []
+    for k, (index, _, _, _) in enumerate(SAMPLE_SIZE_PAIRS):
+        base, t = 0x1000 | (index << 3), 1000 + 100 * k
+        msgs += [
+            _raw_v2(base, t, bytes([1, 2, 3, 4])),
+            _raw_v3(base | 4, bytes([5, 6])),
+            _raw_v2(base | 4, t + 6, bytes([7, 8, 9, 10])),
+            _raw_v3(base | 4, bytes([11, 12])),
+            _raw_v2(base, t + 10, bytes([13, 14, 15, 16])),
+        ]
+    for k, (index, _, _, _) in enumerate(SAMPLE_SIZE_ORPHANS):
+        field, t = 0x1004 | (index << 3), 1500 + 100 * k
+        msgs += [
+            _raw_v2(field, t, bytes([0x11, 0x12, 0x13, 0x14])),
+            _raw_v2(field, t + 40, bytes([0x21, 0x22, 0x23, 0x24])),
+        ]
+    definitions = [
+        channel(i, name, decoder, width, hardware_id=1, hardware_ref=9)
+        for i, name, decoder, width in SAMPLE_SIZE_ORPHANS
+    ] + [
+        channel(i, name, decoder, width, period_us=2000, hardware_id=1, hardware_ref=7)
+        for i, name, decoder, width in SAMPLE_SIZE_PAIRS
+    ]
+    return _expansion_device(*definitions) + b"".join(msgs)
 
 
 def gps_week() -> bytes:
@@ -293,6 +444,9 @@ def inputs() -> dict[str, bytes]:
         "name-collision.xrk": name_collision(),
         "config-restart.xrk": restart(),
         "expansion.xrk": expansion_cases(),
+        "expansion-reordered-ids.xrk": expansion_reordered_ids(),
+        "expansion-missing-chs.xrk": expansion_missing_chs(),
+        "expansion-sample-sizes.xrk": expansion_sample_sizes(),
         "gps-week.xrk": gps_week(),
         "laps.xrk": base
         + begin

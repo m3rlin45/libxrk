@@ -44,6 +44,7 @@ def test_expansion_projection_keeps_priority_rules_and_wire_bits():
 
     parsed = SimpleNamespace(
         expansion_channel_map={0x10: 7, 0x14: 7},
+        channel_sizes={7: 2},
         messages=[
             packet("V3", 0x14, 10, [0x7E01]),
             packet("V2", 0x14, 12, [0x7E02, 0x3C00]),
