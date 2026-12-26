@@ -96,9 +96,9 @@ pub struct Output {
 ///    when the parser found no LAP messages. Detection runs on the repaired
 ///    timecodes, so GPS-detected laps never need a correction of their own.
 pub fn process(input: Input<'_>) -> Result<Output, Error> {
-    let mut channels = decode_gps(input.gps_data, input.time_offset)?;
+    let gnfi = decode_gnfi_timecodes(input.gnfi_data, input.time_offset);
+    let mut channels = processing::decode_with_clock(input.gps_data, input.time_offset, &gnfi)?;
     if let Some(ch) = channels.as_mut() {
-        let gnfi = decode_gnfi_timecodes(input.gnfi_data, input.time_offset);
         let corrections = detect_gap_corrections(
             &ch.timecodes,
             &gnfi,

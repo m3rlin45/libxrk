@@ -61,3 +61,57 @@ When using Wine, check that a known-good vendor XRZ opens before interpreting a 
 * Each `comparisons/ID.json` compares the DLL with each successful parser. Sample counts, unmatched names, units, time shifts and value deltas are independent. Regular and raw GPS timestamps use seconds in both builds. Whole-session derived GPS timestamps use milliseconds on August 1, 2018 and seconds on November 25, 2026. The comparator selects this convention by DLL SHA-256 and stops on unknown builds. ITOW values remain milliseconds. Week N values count weeks. Regular display aliases allow spaces for underscores and a trailing ` (not logged)` only for unique targets, reserving synthesized GPS names when present. Unnamed raw placeholders have null targets. Check both unit fields before interpreting value deltas. The comparator uses exported values without unit conversions. The join permits 1 ns of conversion noise at an integer millisecond and matches the nth duplicate to the nth duplicate. Positional comparison also runs when the grids differ. No clock offset is fitted. Off-grid and one-sided rows cannot count as exact matches. Zero overlap is untested.
 * Values are widened to binary64 for the DLL comparison. `bits` counts differing bit patterns. `unequal` treats two NaNs as equal. `beyond` counts nonfinite disagreements and finite errors above `1e-8 + 1e-5 * abs(DLL)`. This diagnostic does not define equivalence. `maximum` is the largest finite absolute error. Aligned witnesses contain the joined index, DLL value, reader value, millisecond, DLL index and reader index. `interpolation` evaluates a second view of derived GPS by linear interpolation of the DLL series at covered library times, with no extrapolation. Raw ECEF also has integer centimeter or centimeter-per-second comparisons.
 * Session strings in the binary preserve the DLL's bytes using a Latin-1 mapping. The API exposes no reliable encoding tag. Compare only the six calendar and clock fields in its session time structure. Compare lap starts and durations in milliseconds. Lap type and lap number have no equivalent on this DLL interface.
+
+### GPS controls (#197)
+
+Use the November 25 2026 build (15:24:36), SHA-256
+`a137bd447889f99d90fc34b7fc515edae5c4d2f95024c77d1a0c228abe4c3da4`.
+Each input runs in a fresh process with vendor default GPS sampling
+(`set_GPS_sample_freq` uncalled). The sidecar fingerprints this setting and the loaded
+DLL. With `--gps-only`, the regular section is empty and whole-session laps are retained.
+
+```bash
+uv run python -m spec.tests.synthetic_cases "$out/gps" --gps-controls > "$out/gps.jsonl"
+uv run python -m tests.reference_dll.extract_manifest "$out/gps.jsonl" "$out/gps-dll" \
+  --python "$WIN_PYTHON" --dll "$AIM_DLL" --gps-only
+(cd "$out/gps-dll" && python -m zipfile -c "$out/gps_controls.zip" syn-*.bin syn-*.json)
+```
+
+For recordings, run the inventory above, capture into `$out/dll` with
+`--gps-only` and run the following command. Keep its output private.
+
+```bash
+uv run python -m tests.reference_dll.audit_gps "$out/manifest.jsonl" "$out" --jobs 4 > "$out/gps-report.jsonl"
+```
+
+The last line totals files and distinct GPS byte streams. Raw comparisons
+preserve source order, aligning unequal lengths by ordered iTOW matches.
+Field changes use cm, cm/s, satellite count, ms and weeks. Time differences
+compare the DLL clock to public timestamps. Corrected logger counts cover
+unmatched rows only. Derived comparisons use the units in each row and
+the exact and interpolated grids described above.
+
+| November 2026 baseline | Files | Distinct GPS streams |
+|---|---:|---:|
+| Inputs | 872 | 437 |
+| Raw GPS rows | 22,298,039 | 11,126,319 |
+| Scored inputs | 870 | 436 |
+| Matched DLL rows | 22,203,684 | 11,079,141 |
+| DLL-only rows or changed raw measurements | 0 | 0 |
+| Source-only rows | 93,079 | 46,540 |
+| Supported partial positions | 2 | 1 |
+| Supported full duplicate-time fixes | 2 | 1 |
+| Matched rows with clock differences | 152,120 | 76,060 |
+
+All original inputs opened. One XRK/XRZ pair returned -2 on every raw
+sample count and no derived channels. Its 638 rows per file are unscored.
+The DLL and library also differ on lap boundaries or counts in 332 files.
+Before and after the change, both backends agreed on every GPS channel
+and lap. No lap changed. The three streams with clock differences were unchanged.
+
+Review of the two layouts found a partial position within a metre of both
+neighbors, with the second logger word within 2 ms of GNFI, and a complete
+fix with distinct position and velocity on a continuous 40 ms receiver clock.
+Only the former changed output, at that row and the next velocity differences.
+The latter already retained all 506 observations. No estimate or other
+source-only row counts as a recovery. This measures coverage, not accuracy.

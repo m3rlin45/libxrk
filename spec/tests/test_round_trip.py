@@ -16,6 +16,8 @@ from spec.xrk_format import (
     CHSPayload,
     GRPPayload,
     GPSPayload,
+    MixedGPSPayload,
+    ParseResult,
     GNFIPayload,
     LAPPayload,
     CDEPayload,
@@ -31,6 +33,7 @@ from spec.xrk_format import (
     cMessageV3Compiled,
 )
 from spec.tests.conftest import ISSUE68_XRZ
+from tests.gps_synth import controls
 
 
 # ---------------------------------------------------------------------------
@@ -479,3 +482,20 @@ class TestCMessageRoundTrip:
             assert reparsed.channel_field == msg.parsed["channel_field"]
             assert reparsed.timecode == msg.parsed["timecode"]
             assert bytes(reparsed.data) == msg.parsed["data"]
+
+
+@pytest.mark.parametrize("name, data", controls().items())
+def test_gps_controls(name, data):
+    records = [data[i : i + 56] for i in range(0, len(data), 56)]
+    for i, raw in enumerate(records):
+        if i == 1 and name in ("mixed", "no_fix", "ambiguous"):
+            p = MixedGPSPayload.parse(raw)
+            assert (p.timecode, p.embedded_ms, p.lat, p.lon) == (1000, 1040, -300000000, 600000000)
+            assert (p.height, p.hMSL, p.hAcc, p.vAcc) == (100000, 82000, 700, 1100)
+            assert MixedGPSPayload.build(p) == raw
+        else:
+            assert GPSPayload.build(GPSPayload.parse(raw)) == raw
+    samples = ParseResult(gps_payloads=records).get_gps_samples()
+    assert [i for i, row in enumerate(samples) if "embedded_ms" in row] == (
+        [1] if name == "mixed" else []
+    )
