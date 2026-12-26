@@ -1814,11 +1814,16 @@ def _decode_c_variant_samples(parsed, ch_idx):
     canonical rules from spec/docs/unknown_regions.md, with the priority
     resolution Cython and Rust both apply (V2(base)/V1 = 3 > V3 = 2 > V2(+4) = 1).
 
+    The split of each payload into the channel's own samples, their order
+    and the paired channels' slots come from the spec (expansion_samples,
+    expansion_sample_slots); values are decoded with the channel's codec.
+
     Returns {logger_tc: value}. Orphan channels (accels, no pair partner)
-    use V2[0]@tc, V2[1]@tc-2. Paired channels use V2(base)[1]@tc-4 and
-    V2(+4)[0]@tc-2, V2(+4)[1]@tc-4.
+    keep this helper's own placement, a constant shift from the backends':
+    their samples, in time order, 2 ms apart ending at tc, at priority 3
+    (for 2-byte samples V2[0]@tc, V2[1]@tc-2).
     """
-    import numpy as np
+    from spec.xrk_format import channel_sample_codec, expansion_sample_slots, expansion_samples
 
     pair_fields = {}
     for cf, idx in parsed.expansion_channel_map.items():
@@ -1828,13 +1833,15 @@ def _decode_c_variant_samples(parsed, ch_idx):
 
     pair = pair_fields.get(ch_idx)
     base_cf, plus4_cf = pair if pair else (None, None)
+    width = parsed.channel_sizes[ch_idx]
+    codec = channel_sample_codec(parsed.channels[ch_idx])
 
     samples = {}  # tc -> (value, priority)
 
-    def put(tc, val, prio):
+    def put(tc, raw, prio):
         existing = samples.get(tc)
         if existing is None or prio > existing[1]:
-            samples[tc] = (val, prio)
+            samples[tc] = (codec.parse(raw), prio)
 
     for m in parsed.data_messages():
         if m.msg_type != "c" or m.parsed.get("channel_index") != ch_idx:
@@ -1843,29 +1850,20 @@ def _decode_c_variant_samples(parsed, ch_idx):
         variant = p.get("variant")
         cf = p["channel_field"]
         data = p["data"]
+        tc = p["timecode"]
         if variant == "V1":
-            tc = p["timecode"]
-            put(tc, float(np.frombuffer(data[:2], dtype=np.float16)[0]), 3)
-        elif variant == "V2":
-            tc = p["timecode"]
-            v0 = float(np.frombuffer(data[0:2], dtype=np.float16)[0])
-            v1 = float(np.frombuffer(data[2:4], dtype=np.float16)[0])
-            if base_cf is not None:
-                if cf == base_cf:
-                    put(tc, v0, 3)
-                    put(tc - 4, v1, 3)
-                else:  # +4
-                    put(tc - 2, v0, 1)
-                    put(tc - 4, v1, 1)
-            else:
-                # Orphan accelerometer: V2[0]@tc, V2[1]@tc-2
-                put(tc, v0, 3)
-                put(tc - 2, v1, 3)
-        elif variant == "V3":
-            tc = p["timecode"]
-            if tc < 0:
-                continue
-            put(tc, float(np.frombuffer(data[:2], dtype=np.float16)[0]), 2)
+            put(tc, data[:width], 3)
+            continue
+        if variant == "V3" and tc < 0:
+            continue
+        raws = expansion_samples(variant, data, width)
+        if variant == "V2" and base_cf is None:
+            # Orphan: this helper's placement (see the docstring).
+            offsets, prio = [-2 * (len(raws) - 1 - j) for j in range(len(raws))], 3
+        else:
+            offsets, prio = expansion_sample_slots(variant, cf == base_cf, width)
+        for offset, raw in zip(offsets, raws):
+            put(tc + offset, raw, prio)
 
     return {tc: v for tc, (v, _) in samples.items()}
 

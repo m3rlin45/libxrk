@@ -478,6 +478,66 @@ cdef class _SampleAccumulators:
                 c.sampledata = _vals.data
 
 
+def _expansion_channel_index(channel_field, channels):
+    """The CHS channel a V2/V3 (c) message's channel_field carries, or -1.
+
+    spec/xrk_format.py:expansion_channel_index (issue #195): the field
+    encodes the CHS index as (channel_field & 0x0FFF) >> 3 and resolves to
+    it if a CHS with that index exists; there is no other condition. Each
+    field resolves on its own, so an unresolved field never moves another
+    onto a different channel.
+    """
+    index = (channel_field & 0x0FFF) >> 3
+    if index < len(channels) and channels[index] is not None:
+        return index
+    return -1
+
+
+# Spacing of a cycle's V2/V3 samples in ms.
+_EXPANSION_STEP_MS = 2
+
+
+def _expansion_samples(is_v2, payload, width):
+    """The samples of a V2/V3 payload in time order.
+
+    spec/xrk_format.py:expansion_samples: width-byte slots s0, s1, ...
+    (4 // width of them in a V2, 2 // width in a V3); a V2's first sample
+    is its newest (s1 .. s(n-1), s0), a V3's are in payload order.
+    """
+    count = len(payload) // width if width > 0 else 0
+    samples = [payload[k * width:(k + 1) * width] for k in range(count)]
+    if is_v2:
+        samples = samples[1:] + samples[:1]
+    return samples
+
+
+def _expansion_slots(is_v2, base_side, width):
+    """(offsets in ms, priority) of a V2/V3 message's samples in time order.
+
+    spec/xrk_format.py:expansion_sample_slots. For 2-byte samples: +4 side
+    s1 @ tc-4, s0 @ tc-2 (priority 1); base side s1 @ tc-4, s0 @ tc
+    (priority 3); V3 one sample at its anchor (priority 2).
+    """
+    step = _EXPANSION_STEP_MS
+    n = 4 // width if width > 0 else 0
+    m = 2 // width if width > 0 else 0
+    if not is_v2:
+        return [j * step for j in range(m)], 2
+    first = -2 * step
+    if not base_side:
+        return [first + j * step for j in range(n)], 1
+    if n == 0:
+        return [], 3
+    return [first + j * step for j in range(n - 1)] + [first + (n - 1 + m) * step], 3
+
+
+def _expansion_v3_anchor(anchor_tc, base_anchor, width):
+    """The time of a V3's first sample (spec/xrk_format.py:expansion_v3_anchor)."""
+    step = _EXPANSION_STEP_MS
+    n = 4 // width if width > 0 else 0
+    return anchor_tc + (n - 1) * step - (2 * step if base_anchor else 0)
+
+
 @cython.wraparound(False)
 def _decode_sequence(s, progress=None):
     cdef const cython.uchar[::1] sv = s
@@ -515,12 +575,13 @@ def _decode_sequence(s, progress=None):
     show_bad: cython.int = 0
     # Buffers for V2/V3 (c)-message variants — see spec/docs/unknown_regions.md
     # and spec/xrk_format.py:_resolve_c_variants. Channel_index resolution for
-    # these variants can't happen at parse time (the channel_field→channel_index
-    # mapping is discovered empirically from the full V2/V3 channel_field set
-    # reconciled against CHS). Buffer per ch_field, resolve after the main loop.
-    # Structure: ch_field -> list[(tc, sample_bytes, priority, file_order)]
-    #   priority: 3 = V2(base) V2[0]/V2[1], 2 = V3, 1 = V2(+4) V2[0]/V2[1]
-    #   Higher priority wins on tc collision (V2(base) > V3 > V2(+4)).
+    # these variants happens after the main loop (_expansion_channel_index needs
+    # the final CHS table, and which fields pair up is only known once every
+    # field has been seen). Buffer per ch_field, resolve after the main loop.
+    # Structure: ch_field -> list[(is_v2, base, tc, payload)] in file order;
+    #   V2: base = base-side field, tc = the message's; V3: base = timed from
+    #   a base V2, tc = that V2's. Placed by _expansion_slots after the loop:
+    #   priority 3 = V2(base), 2 = V3, 1 = V2(+4); higher wins on tc collision.
     v2v3_by_cf = {}
     # For V3 timecode synthesis — track most recent V2(base) and V2(+4) tc
     # per pair (keyed by base_cf and plus4_cf respectively) plus file-order
@@ -599,33 +660,30 @@ def _decode_sequence(s, progress=None):
                             data_p.data.insert(data_p.data.end(),
                                                <const cython.uchar *>&msg.c.timecode, last)
                     elif msg.c.unk1 == 0 and msg.c.unk4 == 8:
-                        # V2 long — 16 bytes, two fp16 samples at (tc, tc-4)
-                        # for base ch_field (low nibble 0/8), or (tc-2, tc-4)
-                        # for +4 ch_field (low nibble 4/c). See
-                        # spec/docs/unknown_regions.md for the derivation.
+                        # V2 long — 16 bytes, a 4-byte payload, placed once
+                        # its channel's sample size is known (_expansion_slots).
+                        # See spec/docs/unknown_regions.md for the derivation.
                         if pos + 16 > len_s:
                             raise IndexError
                         if sv[pos+15] != ord_cp:
                             raise ValueError("V2 close: %s at %x" % (chr(s[pos+15]), pos+15))
                         cf = msg.c.channel
                         tc = msg.c.timecode
-                        b0 = bytes(s[pos+11:pos+13])
-                        b1 = bytes(s[pos+13:pos+15])
                         low = cf & 0xF
-                        lst = v2v3_by_cf.setdefault(cf, [])
-                        if low == 0 or low == 8:  # base
-                            lst.append((tc, b0, 3, c_var_pos))
-                            lst.append((tc - 4, b1, 3, c_var_pos))
+                        base_side = low == 0 or low == 8
+                        v2v3_by_cf.setdefault(cf, []).append(
+                            (True, base_side, tc, bytes(s[pos+11:pos+15]))
+                        )
+                        if base_side:
                             last_v2_base_tc[cf] = (tc, c_var_pos)
-                        else:  # +4
-                            lst.append((tc - 2, b0, 1, c_var_pos))
-                            lst.append((tc - 4, b1, 1, c_var_pos))
+                        else:
                             last_v2_plus4_tc[cf] = (tc, c_var_pos)
                         c_var_pos += 1
                         pos += 16
                     elif msg.c.unk1 == 1 and msg.c.unk4 == 2:
-                        # V3 short — 10 bytes, one fp16 sample, tc synthesized
-                        # from the most recent V2 on the same pair in file order.
+                        # V3 short — 10 bytes, a 2-byte payload, timed from
+                        # the most recent V2 on the same pair in file order
+                        # (_expansion_v3_anchor, once the sample size is known).
                         if pos + 10 > len_s:
                             raise IndexError
                         if sv[pos+9] != ord_cp:
@@ -635,17 +693,12 @@ def _decode_sequence(s, progress=None):
                         base_cf = cf ^ 0x4
                         base_entry = last_v2_base_tc.get(base_cf)
                         plus4_entry = last_v2_plus4_tc.get(cf)
-                        synth_tc = -1
                         if base_entry is not None and (
                             plus4_entry is None or base_entry[1] >= plus4_entry[1]
                         ):
-                            synth_tc = base_entry[0] - 2  # mms=2 for shock pots
+                            v2v3_by_cf.setdefault(cf, []).append((False, True, base_entry[0], b))
                         elif plus4_entry is not None:
-                            synth_tc = plus4_entry[0] + 2
-                        if synth_tc >= 0:
-                            v2v3_by_cf.setdefault(cf, []).append(
-                                (synth_tc, b, 2, c_var_pos)
-                            )
+                            v2v3_by_cf.setdefault(cf, []).append((False, False, plus4_entry[0], b))
                         c_var_pos += 1
                         pos += 10
                     else:
@@ -1002,10 +1055,10 @@ def _decode_sequence(s, progress=None):
         raise ValueError("Parser did not consume entire input: pos=%d, len=%d" % (pos, len(s)))
 
     # Resolve V2/V3 (c)-message variants — see spec/xrk_format.py
-    # :_resolve_c_variants for the algorithm and accuracy notes. Mapping
-    # is empirical from the observed channel_field set reconciled against
-    # CHS; sample rows are migrated into acc.gc_data[2] (same normalized
-    # tc(4)+data(N) shape as V1 rows).
+    # :_resolve_c_variants for the algorithm and accuracy notes. Each field
+    # of a pair or orphan resolves to the channel it encodes
+    # (_expansion_channel_index); sample rows are migrated into
+    # acc.gc_data[2] (same normalized tc(4)+data(N) shape as V1 rows).
     if v2v3_by_cf:
         v2v3_cfs = set(v2v3_by_cf.keys())
         pairs = []
@@ -1026,48 +1079,42 @@ def _decode_sequence(s, progress=None):
                 orphans.append(cf)
                 processed.add(cf)
 
-        paired_candidates = []
-        orphan_candidates = []
-        for ch_i, ch_obj in enumerate(channels):
-            if ch_obj is None or len(ch_obj.unknown) < 68:
-                continue
-            if ch_obj.unknown[20] != 20 or ch_obj.source_type != 1:
-                continue
-            hw_id = struct.unpack_from('<H', ch_obj.unknown, 4)[0]
-            if hw_id == 0:
-                continue
-            hw_ref = struct.unpack_from('<I', ch_obj.unknown, 8)[0]
-            ch_mms = struct.unpack_from('<I', ch_obj.unknown, 64)[0] // 1000
-            key = (hw_ref, ch_obj.source_channel_id)
-            if ch_mms <= 5:
-                paired_candidates.append((key, ch_i))
-            elif 5 < ch_mms <= 15:
-                orphan_candidates.append((key, ch_i))
-        paired_candidates.sort()
-        orphan_candidates.sort()
-
+        # A field that does not resolve is left out of the map; no other
+        # field moves.
         expansion_channel_map = {}
-        for (pair_base, pair_plus4), (_, ch_i) in zip(pairs, paired_candidates):
-            expansion_channel_map[pair_base] = ch_i
-            expansion_channel_map[pair_plus4] = ch_i
-        for cf, (_, ch_i) in zip(orphans, orphan_candidates):
-            expansion_channel_map[cf] = ch_i
+        for cf in [f for pair in pairs for f in pair] + orphans:
+            ch_i = _expansion_channel_index(cf, channels)
+            if ch_i >= 0:
+                expansion_channel_map[cf] = ch_i
 
-        # Collect per-channel samples with priority resolution.
+        # Collect per-channel samples with priority resolution: split each
+        # payload into the channel's own samples and place them.
         per_channel = {}  # ch_idx -> dict[tc -> (bytes, priority)]
         for cf, entries in v2v3_by_cf.items():
             ch_i = expansion_channel_map.get(cf)
             if ch_i is None:
                 continue
+            width = channels[ch_i].size
             bucket = per_channel.setdefault(ch_i, {})
-            for sample_tc, sample_bytes, prio, _ in entries:
-                existing = bucket.get(sample_tc)
-                if existing is None or prio > existing[1]:
-                    bucket[sample_tc] = (sample_bytes, prio)
+            for is_v2, base, start, payload in entries:
+                if not is_v2:
+                    start = _expansion_v3_anchor(start, base, width)
+                    if start < 0:
+                        continue  # no V3 sample before the session clock starts
+                offsets, prio = _expansion_slots(is_v2, base, width)
+                for offset, sample_bytes in zip(
+                    offsets, _expansion_samples(is_v2, payload, width)
+                ):
+                    sample_tc = start + offset
+                    existing = bucket.get(sample_tc)
+                    if existing is None or prio > existing[1]:
+                        bucket[sample_tc] = (sample_bytes, prio)
 
         # Migrate into acc.gc_data[2]. Each row = 4 bytes tc + N bytes data
         # (stride = add_helper - 8 matches process_channel's expectation).
         for ch_i, samples_dict in per_channel.items():
+            if not samples_dict:
+                continue  # every message of the channel carried no sample
             _resize_vaccum(acc.gc_data[2], ch_i)
             data_p = &acc.gc_data[2][ch_i]
             # Preserve V1's add_helper if already set; else initialize for V2/V3.

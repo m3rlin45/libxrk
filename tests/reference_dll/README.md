@@ -96,6 +96,17 @@ Select the vendor library with `--dll`. The default remains the 2018 DLL.
 Use `audit_pairs` for comparisons of manifest exports. The older
 `exhaustive_comparison.py` command assumes legacy GPS units.
 
+The DLL-backed spec tests (`spec/tests/conftest.py`) use the 2018 DLL and
+`/usr/lib/wine/wine64` by default. Set `LIBXRK_AIM_DLL` to the path of
+another DLL file and `LIBXRK_WINE` to another Wine binary or wrapper script
+to select them; a path that does not exist fails the tests instead of
+skipping them. `WINEPREFIX` is passed on to Wine when it is set. For the
+2026 DLL under Wine 9.0, which cannot open an XRZ otherwise, use a wrapper
+that fixes the staging-directory permissions with a prefix whose Wine server
+was started through that wrapper:
+`LIBXRK_AIM_DLL=/path/to/MatLabXRK-2022-64-ReleaseU.dll
+LIBXRK_WINE=/path/to/wine-wrapper WINEPREFIX=/path/to/prefix just spec-test`.
+
 ## Corpus Extraction
 
 Use `extract_manifest.py` to capture the DLL's whole-session output. Each
