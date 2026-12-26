@@ -76,6 +76,8 @@ def run_wine(args, env, source, binary, lap_data):
         windows_path(binary),
         windows_path(args.dll),
     ]
+    if args.gps_only:
+        cmd.append("--gps-only")
     if args.per_lap:
         cmd.append(windows_path(lap_data))
     try:
@@ -194,6 +196,7 @@ def main():
     )
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=600, help="seconds per Wine invocation")
+    parser.add_argument("--gps-only", action="store_true", help="skip regular channels")
     parser.add_argument("--per-lap", action="store_true", help="also save all per-lap queries")
     parser.add_argument(
         "--xrz-fallback", action="store_true", help="retry failed XRZ as its XRK payload"
@@ -214,6 +217,8 @@ def main():
         "dll_sha256": sha256(args.dll.read_bytes()).hexdigest(),
         "extractor_sha256": sha256(EXTRACTOR.read_bytes()).hexdigest(),
         "per_lap": args.per_lap,
+        "gps_only": args.gps_only,
+        "gps_sampling": "DLL default",
         "xrz_fallback": args.xrz_fallback,
     }
     env = dict(os.environ, WINEDEBUG="-all", WINELOADER=str(args.wine.resolve()))

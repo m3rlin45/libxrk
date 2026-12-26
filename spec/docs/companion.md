@@ -284,6 +284,15 @@ away from the line, so it never makes that lap an in-lap.
 
 Reference: `crates/libxrk-gps/src/processing.rs` (`decode_gps`).
 
+### Partial NAV-PVT (#125)
+
+One recording repeats a logger word before a second logger word and the
+first 48 bytes of NAV-PVT. See `MixedGPSPayload` and `check_mixed`. Only
+a corroborated fix between two 40 ms intervals supplies position, ellipsoid
+height, fix, satellite count, iTOW and the embedded logger time. The prefix
+ends before velocity. Speed, week, pDOP, NAV-SOL accuracies and differences
+using the missing velocity are NaN. Ordinary duplicate logger times stay intact.
+
 ### Computed GPS Channels
 
 From the raw NAV-SOL fields, the following channels are derived:

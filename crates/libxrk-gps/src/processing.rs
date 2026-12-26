@@ -152,6 +152,14 @@ pub fn decode_gps(
     gps_data: &[u8],
     time_offset: i64,
 ) -> Result<Option<GpsDecodeResult>, crate::Error> {
+    decode_with_clock(gps_data, time_offset, &[])
+}
+
+pub(crate) fn decode_with_clock(
+    gps_data: &[u8],
+    time_offset: i64,
+    gnfi: &[i64],
+) -> Result<Option<GpsDecodeResult>, crate::Error> {
     if gps_data.is_empty() {
         return Ok(None);
     }
@@ -367,7 +375,7 @@ pub fn decode_gps(
     let itow: Vec<f64> = itow_ms.iter().map(|&v| v as f64).collect();
     let week: Vec<f32> = week_raw.iter().map(|&v| v as f32).collect();
 
-    Ok(Some(GpsDecodeResult {
+    let mut channels = GpsDecodeResult {
         timecodes,
         speed,
         latitude,
@@ -383,7 +391,15 @@ pub fn decode_gps(
         lateral_acc,
         yaw_rate,
         week,
-    }))
+    };
+    for i in 1..n.saturating_sub(1) {
+        if raw_timecodes[i] == raw_timecodes[i - 1]
+            && raw_timecodes[i + 1].checked_sub(raw_timecodes[i]) == Some(80)
+        {
+            channels.check_mixed(i, &gps_data[i * 56..][..56], gnfi);
+        }
+    }
+    Ok(Some(channels))
 }
 
 /// Fix timecodes for old MXP firmware that butchers the upper 16 bits.
@@ -418,6 +434,80 @@ pub fn fix_timecodes(timecodes: &mut [i32]) {
 }
 
 impl GpsDecodeResult {
+    // #125: repeated logger word, second timecode and 48 bytes of NAV-PVT.
+    // Check both neighbors before accepting any fields from the prefix.
+    fn check_mixed(&mut self, i: usize, row: &[u8], gnfi: &[i64]) {
+        let word = |offset: usize| i32::from_le_bytes(row[offset..offset + 4].try_into().unwrap());
+        let year = u16::from_le_bytes([row[12], row[13]]);
+        // Preserve ordinary repeated NAV-SOLs, including no-fix and replay.
+        // The prefix's iTOW must contradict SOL fractional time (±500000 ns).
+        if word(0).checked_add(40) != Some(word(4))
+            || !(2000..=2099).contains(&year)
+            || word(8).unsigned_abs() <= 500_000
+        {
+            return;
+        }
+        let days = match row[14] {
+            2 => 28 + u8::from(year.is_multiple_of(4)),
+            4 | 6 | 9 | 11 => 30,
+            1..=12 => 31,
+            _ => 0,
+        };
+        let lat = word(36) as f64 / 1e7;
+        let lon = word(32) as f64 / 1e7;
+        let alt = word(40) as f64 / 1000.0;
+        let tow = word(8) as f64;
+        let t = self.timecodes[i] + 40;
+        let supported = (gnfi.is_empty() || gnfi.iter().any(|g| g.abs_diff(t) <= 2))
+            && (1..=days).contains(&row[15])
+            && row[16] < 24
+            && row[17] < 60
+            && row[18] < 60
+            && row[19] & 7 == 7
+            && row[28] == 3
+            && row[29] & 1 == 1
+            && (1..=64).contains(&row[31])
+            && lat.abs() <= 90.0
+            && lon.abs() <= 180.0
+            && (1..=100000).contains(&word(48))
+            && (1..=100000).contains(&word(52))
+            && self.itow[i - 1] + 40.0 == tow
+            && self.itow[i + 1] - 40.0 == tow
+            && self.week[i - 1] == self.week[i + 1]
+            && [i - 1, i + 1].into_iter().all(|j| {
+                self.fix[j] == 3.0
+                    && (self.latitude[j] - lat).abs() < 0.0001
+                    && (self.longitude[j] - lon).abs() < 0.0001
+                    && (self.altitude[j] - alt).abs() < 10.0
+            });
+
+        // The prefix ends before velocity. Differences involving it are missing too.
+        self.speed[i] = f64::NAN;
+        self.week[i] = f32::NAN;
+        self.pdop[i] = f32::NAN;
+        self.position_accuracy[i] = f32::NAN;
+        self.velocity_accuracy[i] = f32::NAN;
+        self.inline_acc[i..=i + 1].fill(f32::NAN);
+        self.lateral_acc[i..=i + 1].fill(f32::NAN);
+        self.yaw_rate[i..=i + 1].fill(f32::NAN);
+        if supported {
+            self.timecodes[i] = t;
+            self.latitude[i] = lat;
+            self.longitude[i] = lon;
+            self.altitude[i] = alt;
+            self.itow[i] = tow;
+            self.fix[i] = row[28] as f32;
+            self.satellites[i] = row[31] as f32;
+        } else {
+            self.latitude[i] = f64::NAN;
+            self.longitude[i] = f64::NAN;
+            self.altitude[i] = f64::NAN;
+            self.itow[i] = f64::NAN;
+            self.fix[i] = f32::NAN;
+            self.satellites[i] = f32::NAN;
+        }
+    }
+
     /// Get ECEF positions in meters for lap detection (XYZ array).
     pub fn ecef_positions(&self, gps_data: &[u8]) -> Vec<[f64; 3]> {
         let n = gps_data.len() / 56;
