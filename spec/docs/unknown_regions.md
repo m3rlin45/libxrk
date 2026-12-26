@@ -281,7 +281,8 @@ Each 64-byte record:
 Three variants coexist. The `(unk1, unk4)` pair at offsets [2] and [6] acts
 as a variant tag; `unk3` at [5] is `0x84` in all known variants. See also
 `scripts/investigate_missing_data/c_variant_scanner.py` for the RE that
-established the channel_field mapping and timing rules.
+established the timing rules (its channel_field mapping was positional and
+is superseded by the rule below, issue #195).
 
 | Variant | `unk1` | `unk4` | Total size | Payload           | Timecode source               |
 |---------|:------:|:------:|:----------:|-------------------|-------------------------------|
@@ -294,10 +295,40 @@ established the channel_field mapping and timing rules.
 **V1** uses `channel_index = channel_field >> 3`, with the low 3 bits always
 equal to 0x4.
 
-**V2 and V3** do not follow the V1 rule (observed `channel_field` values
-for V2/V3 exceed the valid CHS index range and the low 3 bits vary). The
-mapping is resolved empirically against CHS at post-parse time — see
-`spec.xrk_format._resolve_c_variants` and issue #68:
+**V2 and V3** carry bits above the index (`0x1` in the top nibble on
+every observed logger, e.g. `0x12ac`), and the low 3 bits are `0` or `4`
+(base or +4 side of a pair, below), so `>> 3` alone does not give the
+index. The low 12 bits do: a V2/V3 field encodes CHS index
+`(channel_field & 0x0FFF) >> 3` (`spec.xrk_format.expansion_channel_index`,
+issue #195). The field resolves to that index if a CHS with that index
+exists and its `decoder_type` is 20 (float16, the only sample type V2/V3
+messages have been seen to carry). Otherwise the field is unresolved, its
+messages keep `channel_index = -1` and their samples are dropped; no other
+field moves onto a different channel because of it. Nothing else in the CHS
+(`source_channel_id`, `hardware_ref`, sample period) takes part.
+
+On the issue68 and issue84 loggers:
+
+| `channel_field`      | `(f & 0x0fff) >> 3` | CHS name     | source ID |
+|----------------------|--------------------:|--------------|----------:|
+| `0x1290` / `0x1294`  | 82                  | LR_Shock_Pot | 2         |
+| `0x1298` / `0x129c`  | 83                  | RR_Shock_Pot | 3         |
+| `0x12ac`             | 85                  | LateralAcc   | 21        |
+| `0x12b4`             | 86                  | InlineAcc    | 20        |
+| `0x12bc`             | 87                  | VerticalAc   | 22        |
+| `0x12e8` / `0x12ec`  | 93                  | LF_Shock_Pot | 2         |
+| `0x12f0` / `0x12f4`  | 94                  | RF_Shock_Pot | 3         |
+
+AiM's DLL returns the values of `0x12ac` as LateralAcc and those of
+`0x12b4` as InlineAcc, every ordered value on both fixtures. An earlier
+rule assigned fields to CHS channels by position (fields in ascending order
+against `decoder_type=20`, `source_type=1`, `hardware_id ≠ 0` channels
+sorted by `(hardware_ref, source_channel_id)` and split by sample period);
+the source IDs 21, 20, 22 made it swap LateralAcc and InlineAcc (#195).
+
+Which fields are read at all, and how V3 timecodes are anchored, depends on
+how the observed fields group (`spec.xrk_format._resolve_c_variants`,
+issue #68):
 
 - V2/V3 `channel_field` values in the observed corpus form **pairs**
   `(base, base+4)` where `base & 0xF ∈ {0, 8}`. Each pair represents one
@@ -306,10 +337,8 @@ mapping is resolved empirically against CHS at post-parse time — see
 - **Orphan** channel_fields appear only on V2 messages with no paired
   partner. Each orphan is one logical channel (typically a 100Hz
   accelerometer).
-- Pairs and orphans are assigned to CHS channels (`decoder_type=20`,
-  `source_type=1`, `hardware_id ≠ 0`) in sorted order of
-  `(hardware_ref, source_channel_id)`, partitioned by sample period:
-  `mms ≤ 5` → paired candidates, `5 < mms ≤ 15` → orphan candidates.
+- Each field of a pair or orphan resolves by the rule above; the two
+  fields of a pair encode the same index.
 
 ### V2 payload layout
 

@@ -478,6 +478,24 @@ cdef class _SampleAccumulators:
                 c.sampledata = _vals.data
 
 
+def _expansion_channel_index(channel_field, channels):
+    """The CHS channel a V2/V3 (c) message's channel_field carries, or -1.
+
+    spec/xrk_format.py:expansion_channel_index (issue #195): the field
+    encodes the CHS index as (channel_field & 0x0FFF) >> 3. It resolves to
+    that index if a CHS with that index exists and its decoder is 20
+    (float16, the only sample type V2/V3 messages carry); otherwise it is
+    unresolved and its samples are dropped. Each field resolves on its own,
+    so an unresolved field never moves another onto a different channel.
+    """
+    index = (channel_field & 0x0FFF) >> 3
+    if index < len(channels):
+        ch_obj = channels[index]
+        if ch_obj is not None and len(ch_obj.unknown) > 20 and ch_obj.unknown[20] == 20:
+            return index
+    return -1
+
+
 @cython.wraparound(False)
 def _decode_sequence(s, progress=None):
     cdef const cython.uchar[::1] sv = s
@@ -515,9 +533,9 @@ def _decode_sequence(s, progress=None):
     show_bad: cython.int = 0
     # Buffers for V2/V3 (c)-message variants — see spec/docs/unknown_regions.md
     # and spec/xrk_format.py:_resolve_c_variants. Channel_index resolution for
-    # these variants can't happen at parse time (the channel_field→channel_index
-    # mapping is discovered empirically from the full V2/V3 channel_field set
-    # reconciled against CHS). Buffer per ch_field, resolve after the main loop.
+    # these variants happens after the main loop (_expansion_channel_index needs
+    # the final CHS table, and which fields pair up is only known once every
+    # field has been seen). Buffer per ch_field, resolve after the main loop.
     # Structure: ch_field -> list[(tc, sample_bytes, priority, file_order)]
     #   priority: 3 = V2(base) V2[0]/V2[1], 2 = V3, 1 = V2(+4) V2[0]/V2[1]
     #   Higher priority wins on tc collision (V2(base) > V3 > V2(+4)).
@@ -1002,10 +1020,10 @@ def _decode_sequence(s, progress=None):
         raise ValueError("Parser did not consume entire input: pos=%d, len=%d" % (pos, len(s)))
 
     # Resolve V2/V3 (c)-message variants — see spec/xrk_format.py
-    # :_resolve_c_variants for the algorithm and accuracy notes. Mapping
-    # is empirical from the observed channel_field set reconciled against
-    # CHS; sample rows are migrated into acc.gc_data[2] (same normalized
-    # tc(4)+data(N) shape as V1 rows).
+    # :_resolve_c_variants for the algorithm and accuracy notes. Each field
+    # of a pair or orphan resolves to the channel it encodes
+    # (_expansion_channel_index); sample rows are migrated into
+    # acc.gc_data[2] (same normalized tc(4)+data(N) shape as V1 rows).
     if v2v3_by_cf:
         v2v3_cfs = set(v2v3_by_cf.keys())
         pairs = []
@@ -1026,32 +1044,13 @@ def _decode_sequence(s, progress=None):
                 orphans.append(cf)
                 processed.add(cf)
 
-        paired_candidates = []
-        orphan_candidates = []
-        for ch_i, ch_obj in enumerate(channels):
-            if ch_obj is None or len(ch_obj.unknown) < 68:
-                continue
-            if ch_obj.unknown[20] != 20 or ch_obj.source_type != 1:
-                continue
-            hw_id = struct.unpack_from('<H', ch_obj.unknown, 4)[0]
-            if hw_id == 0:
-                continue
-            hw_ref = struct.unpack_from('<I', ch_obj.unknown, 8)[0]
-            ch_mms = struct.unpack_from('<I', ch_obj.unknown, 64)[0] // 1000
-            key = (hw_ref, ch_obj.source_channel_id)
-            if ch_mms <= 5:
-                paired_candidates.append((key, ch_i))
-            elif 5 < ch_mms <= 15:
-                orphan_candidates.append((key, ch_i))
-        paired_candidates.sort()
-        orphan_candidates.sort()
-
+        # A field that does not resolve is left out of the map; no other
+        # field moves.
         expansion_channel_map = {}
-        for (pair_base, pair_plus4), (_, ch_i) in zip(pairs, paired_candidates):
-            expansion_channel_map[pair_base] = ch_i
-            expansion_channel_map[pair_plus4] = ch_i
-        for cf, (_, ch_i) in zip(orphans, orphan_candidates):
-            expansion_channel_map[cf] = ch_i
+        for cf in [f for pair in pairs for f in pair] + orphans:
+            ch_i = _expansion_channel_index(cf, channels)
+            if ch_i >= 0:
+                expansion_channel_map[cf] = ch_i
 
         # Collect per-channel samples with priority resolution.
         per_channel = {}  # ch_idx -> dict[tc -> (bytes, priority)]

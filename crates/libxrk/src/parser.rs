@@ -1345,10 +1345,29 @@ fn try_parse_c_message(data: &[u8], pos: usize, state: &mut ParserState) -> Opti
     }
 }
 
+/// The CHS channel a V2/V3 (c) message's channel_field carries, or None
+/// (spec/xrk_format.py:expansion_channel_index, issue #195).
+///
+/// The field encodes the CHS index as `(channel_field & 0x0FFF) >> 3`. It
+/// resolves to that index if a CHS with that index exists and its decoder
+/// is 20 (float16, the only sample type V2/V3 messages carry); otherwise it
+/// is unresolved and its samples are dropped. Each field resolves on its
+/// own, so an unresolved field never moves another onto a different channel.
+fn expansion_channel_index(
+    channel_field: u16,
+    channels: &HashMap<u16, ChannelInfo>,
+) -> Option<u16> {
+    let index = (channel_field & 0x0FFF) >> 3;
+    match channels.get(&index) {
+        Some(info) if info.chs.decoder_type == 20 => Some(index),
+        _ => None,
+    }
+}
+
 /// After the main scan completes, resolve V2/V3 channel_fields to channel
-/// indices using the algorithm in spec/xrk_format.py:_resolve_c_variants,
-/// then migrate buffered samples into gc_data[2] (same normalized layout
-/// as V1 rows: tc(4) + data(N)).
+/// indices as spec/xrk_format.py:_resolve_c_variants does, then migrate
+/// buffered samples into gc_data[2] (same normalized layout as V1 rows:
+/// tc(4) + data(N)).
 fn resolve_c_variants(state: &mut ParserState) {
     if state.v2v3_by_cf.is_empty() {
         return;
@@ -1378,37 +1397,21 @@ fn resolve_c_variants(state: &mut ParserState) {
         }
     }
 
-    // Phase 2 — identify CHS candidates. Expansion fp16 channels with
-    // hw_id != 0; partition by sample period.
-    let mut paired_candidates: Vec<((u32, u16), u16)> = Vec::new();
-    let mut orphan_candidates: Vec<((u32, u16), u16)> = Vec::new();
-    for (&ch_idx, ch_info) in &state.channels {
-        let chs = &ch_info.chs;
-        if chs.decoder_type != 20 || chs.source_type != 1 || chs.hardware_id == 0 {
-            continue;
-        }
-        let mms = chs.mms();
-        let key = (chs.hardware_ref, chs.source_channel_id);
-        if mms <= 5 {
-            paired_candidates.push((key, ch_idx));
-        } else if 5 < mms && mms <= 15 {
-            orphan_candidates.push((key, ch_idx));
-        }
-    }
-    paired_candidates.sort();
-    orphan_candidates.sort();
-
-    // Phase 3 — build the channel_field → channel_index map.
+    // Phase 2 — build the channel_field → channel_index map: each field of
+    // a pair or orphan resolves to the channel it encodes. A field that does
+    // not resolve is left out of the map; no other field moves.
     let mut expansion_map: HashMap<u16, u16> = HashMap::new();
-    for ((base, plus4), (_, ch_idx)) in pairs.iter().zip(paired_candidates.iter()) {
-        expansion_map.insert(*base, *ch_idx);
-        expansion_map.insert(*plus4, *ch_idx);
-    }
-    for (cf, (_, ch_idx)) in orphans.iter().zip(orphan_candidates.iter()) {
-        expansion_map.insert(*cf, *ch_idx);
+    let fields = pairs
+        .iter()
+        .flat_map(|&(base, plus4)| [base, plus4])
+        .chain(orphans.iter().copied());
+    for cf in fields {
+        if let Some(ch_idx) = expansion_channel_index(cf, &state.channels) {
+            expansion_map.insert(cf, ch_idx);
+        }
     }
 
-    // Phase 4 — per-channel sample collection with priority resolution.
+    // Phase 3 — per-channel sample collection with priority resolution.
     let mut per_channel: HashMap<u16, HashMap<i32, (Vec<u8>, u8)>> = HashMap::new();
     for (&cf, entries) in &state.v2v3_by_cf {
         let Some(&ch_idx) = expansion_map.get(&cf) else {
@@ -1423,7 +1426,7 @@ fn resolve_c_variants(state: &mut ParserState) {
         }
     }
 
-    // Phase 5 — migrate into gc_data[2] in strictly increasing tc order.
+    // Phase 4 — migrate into gc_data[2] in strictly increasing tc order.
     // Row layout matches V1: 4 bytes tc + N bytes data. add_helper stays
     // at size + 12 (set by register_chs).
     for (ch_idx, samples) in per_channel {
@@ -2826,5 +2829,161 @@ mod tests {
             ChannelValues::Int16(v) => assert_eq!(v[0], -300),
             _ => panic!("expected Int16"),
         }
+    }
+
+    // ── V2/V3 (c) channel_field resolution (issue #195) ───────────────
+
+    /// CHS of an expansion-device float16 channel: hardware_id 1, the given
+    /// hardware_ref and source_channel_id.
+    fn make_expansion_chs(
+        index: u16,
+        name: &str,
+        decoder_type: u8,
+        period_us: u32,
+        hardware_ref: u32,
+        source_channel_id: u16,
+    ) -> Vec<u8> {
+        let mut data = make_chs_bytes(index, "Exp", name, decoder_type, 2, 0, period_us);
+        data[4..6].copy_from_slice(&1u16.to_le_bytes()); // hardware_id
+        data[6..8].copy_from_slice(&source_channel_id.to_le_bytes());
+        data[8..12].copy_from_slice(&hardware_ref.to_le_bytes());
+        data[16] = 1; // source_type: internal
+        make_header_frame("CHS", 1, &data)
+    }
+
+    fn f16_bytes(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect()
+    }
+
+    fn make_v2(channel_field: u16, timecode: i32, v0: f32, v1: f32) -> Vec<u8> {
+        make_c_message_raw(0, channel_field, 0x84, 8, timecode, &f16_bytes(&[v0, v1]))
+    }
+
+    fn make_v3(channel_field: u16, v: f32) -> Vec<u8> {
+        let mut msg = vec![b'(', b'c', 1];
+        msg.extend_from_slice(&channel_field.to_le_bytes());
+        msg.extend_from_slice(&[0x84, 2]);
+        msg.extend_from_slice(&f16_bytes(&[v]));
+        msg.push(b')');
+        msg
+    }
+
+    /// (logger timecode, value) pairs of a float16 channel.
+    fn f16_samples(result: &ParseResult, index: u16) -> Vec<(i64, f32)> {
+        let ch = &result.channel_data[&index];
+        let ChannelValues::Float16(values) = &ch.values else {
+            panic!("channel {index}: expected Float16");
+        };
+        ch.timecodes
+            .iter()
+            .zip(values)
+            .map(|(&t, v)| (t + result.time_offset, v.to_f32()))
+            .collect()
+    }
+
+    /// The clock channel and its (S sample at 500 ms, the earliest timecode.
+    fn clock() -> (Vec<u8>, Vec<u8>) {
+        let chs = make_header_frame(
+            "CHS",
+            1,
+            &make_chs_bytes(0, "Clk", "Clock", 1, 2, 0, 10_000),
+        );
+        (chs, make_s_message(500, 0, &1u16.to_le_bytes()))
+    }
+
+    #[test]
+    fn test_v2v3_field_resolves_to_encoded_index_not_source_id_order() {
+        // Source IDs run against CHS order on both devices (as LateralAcc 21
+        // and InlineAcc 20 on the issue68 logger); each field still lands on
+        // the CHS index it encodes, (field & 0x0FFF) >> 3.
+        let (clock_chs, clock_sample) = clock();
+        let headers = [
+            clock_chs,
+            make_expansion_chs(2, "Pot A", 20, 2000, 7, 31),
+            make_expansion_chs(3, "Pot B", 20, 2000, 7, 30),
+            make_expansion_chs(5, "Lateral", 20, 10_000, 9, 21),
+            make_expansion_chs(6, "Inline", 20, 10_000, 9, 20),
+            make_expansion_chs(7, "Vertical", 20, 10_000, 9, 22),
+        ];
+        let msgs = [
+            clock_sample,
+            make_v2(0x1010, 1000, 10.0, 11.0),
+            make_v2(0x1018, 1000, 20.0, 21.0),
+            make_v2(0x102C, 1000, 0.25, 0.5),
+            make_v3(0x1014, 12.0),
+            make_v2(0x1014, 1006, 13.0, 14.0),
+            make_v2(0x101C, 1006, 22.0, 23.0),
+            make_v2(0x102C, 1010, 0.75, 1.0),
+            make_v2(0x1034, 1020, -2.0, -3.0),
+            make_v2(0x103C, 1030, -1.0, -1.25),
+        ];
+        let result = parse_xrk(&build_xrk_stream(&headers, &msgs), None).unwrap();
+        assert_eq!(result.time_offset, 500);
+        assert_eq!(
+            f16_samples(&result, 2),
+            [
+                (996, 11.0),
+                (998, 12.0),
+                (1000, 10.0),
+                (1002, 14.0),
+                (1004, 13.0)
+            ]
+        );
+        assert_eq!(
+            f16_samples(&result, 3),
+            [(996, 21.0), (1000, 20.0), (1002, 23.0), (1004, 22.0)]
+        );
+        assert_eq!(
+            f16_samples(&result, 5),
+            [(996, 0.5), (998, 0.25), (1006, 1.0), (1008, 0.75)]
+        );
+        assert_eq!(f16_samples(&result, 6), [(1016, -3.0), (1018, -2.0)]);
+        assert_eq!(f16_samples(&result, 7), [(1026, -1.25), (1028, -1.0)]);
+    }
+
+    #[test]
+    fn test_v2v3_field_without_float16_chs_is_dropped_without_shifting() {
+        // 0x1010/0x1014 encode index 2 and 0x1034 index 6, which have no
+        // CHS; 0x1044 encodes 8, an int16 channel. Their samples are
+        // dropped and every other field keeps its own channel.
+        let (clock_chs, clock_sample) = clock();
+        let headers = [
+            clock_chs,
+            make_expansion_chs(3, "Pot B", 20, 2000, 7, 30),
+            make_expansion_chs(5, "Lateral", 20, 10_000, 9, 21),
+            make_expansion_chs(7, "Vertical", 20, 10_000, 9, 22),
+            make_expansion_chs(8, "Counter", 4, 10_000, 9, 23),
+        ];
+        let msgs = [
+            clock_sample,
+            make_v2(0x1010, 1000, 90.0, 91.0),
+            make_v2(0x1018, 1000, 20.0, 21.0),
+            make_v2(0x102C, 1000, 0.25, 0.5),
+            make_v3(0x1014, 92.0),
+            make_v2(0x1014, 1006, 93.0, 94.0),
+            make_v2(0x101C, 1006, 22.0, 23.0),
+            make_v2(0x102C, 1010, 0.75, 1.0),
+            make_v2(0x1034, 1020, -2.0, -3.0),
+            make_v2(0x103C, 1030, -1.0, -1.25),
+            make_v2(0x1044, 1040, 7.0, 8.0),
+        ];
+        let result = parse_xrk(&build_xrk_stream(&headers, &msgs), None).unwrap();
+        assert_eq!(result.time_offset, 500);
+        assert_eq!(
+            f16_samples(&result, 3),
+            [(996, 21.0), (1000, 20.0), (1002, 23.0), (1004, 22.0)]
+        );
+        assert_eq!(
+            f16_samples(&result, 5),
+            [(996, 0.5), (998, 0.25), (1006, 1.0), (1008, 0.75)]
+        );
+        assert_eq!(f16_samples(&result, 7), [(1026, -1.25), (1028, -1.0)]);
+        assert!(result
+            .channel_data
+            .get(&8)
+            .is_none_or(|ch| ch.timecodes.is_empty()));
     }
 }

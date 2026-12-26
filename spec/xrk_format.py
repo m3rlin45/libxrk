@@ -821,7 +821,8 @@ MMessageCompiled = MMessage.compile()
 # V1 is the original format observed on MXP/MXm loggers. V2 and V3 appear on
 # newer loggers (the KK-SII fixture in tests/test_data/issue68/). See
 # scripts/investigate_missing_data/c_variant_scanner.py for the RE that
-# produced the channel_field → channel_index mapping and timing rules.
+# produced the timing rules. The V2/V3 channel_field → channel_index rule is
+# expansion_channel_index() (issue #195).
 
 # V1 — legacy 12-byte header + CHS-sized payload.
 cMessageV1 = Struct(
@@ -840,8 +841,9 @@ cMessageV1 = Struct(
 cMessageV1Compiled = cMessageV1.compile()
 
 # V2 long — 16-byte self-contained message carrying two fp16 samples.
-# channel_index is resolved post-parse from ParseResult.expansion_channel_map
-# (V2/V3 channel_fields don't decode to a valid channel index via >>3).
+# channel_index is resolved post-parse (_resolve_c_variants, by
+# expansion_channel_index): a V2/V3 channel_field has bits above the index
+# (0x1000 on every observed logger), so the V1 rule (>>3) does not apply.
 cMessageV2 = Struct(
     Const(b"\x28\x63"),
     "msg_type" / Computed("c"),
@@ -1251,30 +1253,62 @@ def parse_xrk_bytes(data):
     return result
 
 
+# V2/V3 (c) channel_field → CHS index (issue #195). The low 12 bits of the
+# field are the CHS index shifted left by 3, as in V1; the bits above them
+# are not part of the index (0x1 on every observed logger). The low 3 bits
+# are 0 or 4: base or +4 side of a pair (see _resolve_c_variants).
+EXPANSION_FIELD_INDEX_MASK = 0x0FFF
+# The only sample type V2/V3 messages have been seen to carry: float16.
+EXPANSION_FIELD_DECODER = 20
+
+
+def expansion_channel_index(channel_field, channels):
+    """The CHS channel a V2/V3 (c) message's channel_field carries, or -1.
+
+    The rule: the field encodes the CHS index as
+    `(channel_field & 0x0FFF) >> 3`. The field resolves to that index if a
+    CHS with that index exists and its decoder_type is 20 (float16, the
+    only sample type V2/V3 messages carry); otherwise it is unresolved (-1)
+    and its samples are dropped. A field resolves on its own: one that does
+    not resolve never moves another field onto a different channel, and
+    nothing else in the CHS (source_channel_id, hardware_ref, sample
+    period) takes part.
+
+    On the issue68 and issue84 loggers, 0x12ac → 85 LateralAcc, 0x12b4 →
+    86 InlineAcc and 0x12bc → 87 VerticalAc; AiM's DLL returns the values of
+    0x12ac as LateralAcc (issue #195). An earlier rule assigned fields to
+    channels by position, sorted by (hardware_ref, source_channel_id), and
+    swapped LateralAcc (source ID 21) with InlineAcc (20).
+
+    Args:
+        channel_field: The uint16 at offsets [3:5] of a V2 or V3 message.
+        channels: ParseResult.channels, {channel_index: CHS}.
+
+    Returns:
+        The CHS channel index, or -1 if the field does not resolve.
+    """
+    index = (channel_field & EXPANSION_FIELD_INDEX_MASK) >> 3
+    chs = channels.get(index)
+    if chs is None or getattr(chs, "decoder_type", None) != EXPANSION_FIELD_DECODER:
+        return -1
+    return index
+
+
 def _resolve_c_variants(result):
     """Resolve V2/V3 c-message channel_index and synthesize V3 timecodes.
 
-    V2/V3 c-messages carry a `channel_field` that does not decode to a
-    valid channel index via the V1 rule (`>>3`). Instead, the mapping is
-    discovered empirically from the stream and reconciled against CHS
-    metadata.
-
-    The rule (per scripts/investigate_missing_data/c_variant_scanner.py):
+    The steps:
       1. Collect every distinct (channel_field) observed in V2 or V3 messages.
-      2. Form "pairs" (base, base+4) where both appear with V2 messages.
+      2. Form "pairs" (base, base+4) where the +4 field carries V2 messages.
          Each pair represents a single high-rate (~500Hz) channel (shock pot).
-      3. Orphan channel_fields (V2 only, no pair partner) represent a
-         mid-rate (~100Hz) channel (accelerometer).
-      4. Sort pairs by base ascending; sort orphans ascending.
-      5. From CHS, identify expansion fp16 channels (decoder_type=20,
-         source_type=1, hardware_id≠0). Partition by sample period:
-           - mms ≤ 5  → "paired" CHS candidates  (500Hz class)
-           - 5 < mms ≤ 15 → "orphan" CHS candidates (100Hz class)
-         Sort each group by (hardware_ref, source_channel_id).
-      6. Assign i-th sorted pair to i-th sorted paired CHS channel; same
-         for orphans. Populate result.expansion_channel_map with both
-         channel_fields of each pair mapping to the same channel_index.
-      7. Walk messages in order, synthesizing V3 timecode via a branching
+      3. Orphan channel_fields (no pair partner) represent a mid-rate
+         (~100Hz) channel (accelerometer). A +4 field with no V2 of its own
+         whose base carries V2 is neither (#173) and stays unresolved.
+      4. Resolve each field of a pair or orphan to the CHS channel it
+         encodes (expansion_channel_index); both fields of a pair encode the
+         same index. Populate result.expansion_channel_map with every field
+         that resolves.
+      5. Walk messages in order, synthesizing V3 timecode via a branching
          rule: V3.tc = last_V2(base).tc - mms if V2(base) was most recently
          seen on this pair, else last_V2(+4).tc + mms. Both formulations
          give the same cycle-center tc under uniform 10ms cycles; the
@@ -1338,32 +1372,14 @@ def _resolve_c_variants(result):
         orphans.append(cf)
         processed.add(cf)
 
-    # Phase 3 — identify expansion CHS candidates.
-    paired_candidates = []
-    orphan_candidates = []
-    for idx, ch in result.channels.items():
-        if (
-            getattr(ch, "decoder_type", None) == 20
-            and getattr(ch, "source_type", None) == 1
-            and getattr(ch, "hardware_id", 0) != 0
-        ):
-            mms = result.channel_mms.get(idx, 0)
-            key = (getattr(ch, "hardware_ref", 0), getattr(ch, "source_channel_id", 0))
-            if mms <= 5:
-                paired_candidates.append((key, idx))
-            elif 5 < mms <= 15:
-                orphan_candidates.append((key, idx))
-    paired_candidates.sort()
-    orphan_candidates.sort()
+    # Phase 3 — resolve each field to the channel it encodes. A field that
+    # does not resolve is left out of the map; no other field moves.
+    for cf in [f for pair in pairs for f in pair] + orphans:
+        ch_idx = expansion_channel_index(cf, result.channels)
+        if ch_idx >= 0:
+            result.expansion_channel_map[cf] = ch_idx
 
-    # Phase 4 — assign sorted channel_fields to sorted CHS candidates.
-    for (base, plus4), (_, ch_idx) in zip(pairs, paired_candidates):
-        result.expansion_channel_map[base] = ch_idx
-        result.expansion_channel_map[plus4] = ch_idx
-    for cf, (_, ch_idx) in zip(orphans, orphan_candidates):
-        result.expansion_channel_map[cf] = ch_idx
-
-    # Phase 5 — patch message dicts: channel_index for V2/V3, synthesized
+    # Phase 4 — patch message dicts: channel_index for V2/V3, synthesized
     # timecode for V3. V3 messages always appear on the "+4" side of a pair
     # (channel_field with low nibble 4 or c). Their timecode is the cycle
     # center sample — equivalent to last_V2(base).tc − mms OR
@@ -1452,7 +1468,7 @@ class ParseResult:
     leftover_bytes: int = 0  # Non-zero means unparsed trailing data
     # Populated post-parse for V2/V3 c-message resolution. Maps a (c)
     # channel_field observed in a V2 or V3 message to the CHS channel index
-    # it carries data for. See _resolve_c_variants() below for the rule.
+    # it carries data for. See expansion_channel_index() for the rule.
     expansion_channel_map: dict = field(default_factory=dict)  # {channel_field: channel_index}
     # GRP members that have a CHS, by group_index: a G payload's layout.
     group_members: dict = field(default_factory=dict)  # {group_index: [channel_index]}
