@@ -168,7 +168,7 @@ def write_channel_section(output, lap_output, dll, handle, group, prefix, report
                     lap_output.write(values)
 
 
-def extract(dll, input_path, output_path, lap_path):
+def extract(dll, input_path, output_path, lap_path, gps_only=False):
     report = {
         "status": "ok",
         "groups": {},
@@ -212,6 +212,9 @@ def extract(dll, input_path, output_path, lap_path):
                 output.write(b"XDLL")
                 write_count(output, 1)
                 for group, prefix in CHANNEL_GROUPS:
+                    if gps_only and group == "regular":
+                        write_count(output, 0)
+                        continue
                     write_channel_section(output, lap_output, dll, handle, group, prefix, report)
 
                 write_count(output, report["laps"])
@@ -250,13 +253,16 @@ def extract(dll, input_path, output_path, lap_path):
 
 
 def main():
+    gps_only = "--gps-only" in sys.argv
+    if gps_only:
+        sys.argv.remove("--gps-only")
     if not 3 <= len(sys.argv) <= 5:
         raise SystemExit("Usage: wine_exhaustive_extract.py INPUT XDLL [DLL] [LAP_DATA]")
     default_dll = os.path.join(os.path.dirname(__file__), "MatLabXRK-2017-64-ReleaseU.dll")
     dll_path = sys.argv[3] if len(sys.argv) >= 4 else default_dll
     lap_path = sys.argv[4] if len(sys.argv) >= 5 else None
     ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)
-    report = extract(ctypes.CDLL(dll_path), sys.argv[1], sys.argv[2], lap_path)
+    report = extract(ctypes.CDLL(dll_path), sys.argv[1], sys.argv[2], lap_path, gps_only)
     if report["status"] == "rejected":
         raise SystemExit(json.dumps(report))
     # Keep legacy caller's stdout completion marker and send diagnostics to stderr.

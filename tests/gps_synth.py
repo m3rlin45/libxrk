@@ -92,3 +92,37 @@ def fixture_material(path: Path) -> dict:
         lat, lon = struct.unpack_from("<ii", data, trk["pstart"] + 36)
         start_finish = (lat / 1e7, lon / 1e7)
     return {"gps_data": bytes(gps), "gnfi_data": bytes(gnfi), "start_finish": start_finish}
+
+
+def controls() -> dict[str, bytes]:
+    """Independent 25 Hz controls for the November DLL audit (#197)."""
+
+    # GPS week 2200, 2022-03-06 01:00:00 UTC. At epoch 1 the position
+    # is (-30°, 60°, 100 m), moving north at approximately 10 m/s.
+    def sol(t, epoch, vz=866):
+        step = epoch - 1
+        return gps_record(
+            t,
+            week=2200,
+            itow=3618000 + 40 * epoch,
+            ecef_cm=(276417162 + 10 * step, 478768569 + 17 * step, -317042374 + 35 * step),
+            vel_cms=(250, 433, vz),
+        )
+
+    def mixed(itow=3618040, fix=3):
+        # Duplicate logger word, embedded logger word, NAV-PVT through vAcc.
+        return (
+            struct.pack("<iiIH6BIi", 1000, 1040, itow, 2022, 3, 6, 1, 0, 0, 7, 25, 40000000)
+            + bytes([fix, int(fix == 3), 0, 14])
+            + struct.pack("<iiiiII", 600000000, -300000000, 100000, 82000, 700, 1100)
+        )
+
+    a, b, c = sol(1000, 0), sol(1040, 1), sol(1080, 2)
+    return {
+        "mixed": a + mixed() + c,
+        "duplicate": a + sol(1040, 1, 867) + sol(1040, 2, 868) + sol(1080, 3, 869),
+        "replay": a + b + b + c,
+        "no_fix": a + mixed(fix=0) + c,
+        "reset": a + b + sol(0, 2) + sol(40, 3),
+        "ambiguous": a + mixed(itow=3618080) + c,
+    }
