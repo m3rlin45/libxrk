@@ -2,13 +2,9 @@
 
 import numpy as np
 import pyarrow as pa
-import struct
-from types import SimpleNamespace
 
 from libxrk import LogFile
 from spec.audit_parsers import compare_arrays, compare_logs
-from spec.audit_spec import _expansion_streams
-from spec.xrk_format import ParsedMessage
 
 
 def test_numeric_and_bit_mismatches_are_distinct():
@@ -27,32 +23,6 @@ def test_mixed_numeric_types_keep_large_integer_differences():
     report = compare_arrays(left, right)
     assert report["numeric_mismatches"] == 1
     assert "bit_mismatches" not in report
-
-
-def test_expansion_projection_keeps_priority_rules_and_wire_bits():
-    def packet(variant, field, timestamp, bits):
-        return ParsedMessage(
-            "c",
-            parsed={
-                "variant": variant,
-                "channel_index": 7,
-                "channel_field": field,
-                "timecode": timestamp,
-                "data": b"".join(struct.pack("<H", word) for word in bits),
-            },
-        )
-
-    parsed = SimpleNamespace(
-        expansion_channel_map={0x10: 7, 0x14: 7},
-        channel_sizes={7: 2},
-        messages=[
-            packet("V3", 0x14, 10, [0x7E01]),
-            packet("V2", 0x14, 12, [0x7E02, 0x3C00]),
-            packet("V2", 0x10, 14, [0x4000, 0x8000]),
-        ],
-    )
-    rows = _expansion_streams(parsed)[7]
-    assert rows == {8: (b"\x00\x3c", 1), 10: (b"\x00\x80", 3), 14: (b"\x00\x40", 3)}
 
 
 def test_log_comparison_reports_nullable_fields_and_timestamp_membership():

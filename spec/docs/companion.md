@@ -35,7 +35,11 @@ across all channels.
 Precisely, both backends take the **minimum** of all three candidates: the first
 LAP message's start, the first timecode of every data stream (S/G/M/c, per
 channel or group), and the first GPS record's timecode. The spec implements
-this as `ParseResult.time_offset()`.
+this as `ParseResult.time_offset()`. A V2/V3 `(c` expansion message has no
+candidate of its own: it counts only through the first sample its channel's
+`(c` stream keeps, never through a V2 timecode that yields no kept sample,
+which is what AiM's DLL does (hand-built streams, issue #196; see
+`unknown_regions.md`).
 
 Reference: `_aim_xrk_cy.pyx:530-533`, `_aim_xrk_cy.pyx:662-690`
 
@@ -155,11 +159,13 @@ values exist only after an accumulation pass, which is why both backends
 accumulate first and decode after. Every data message is a list of samples,
 each with a time: S and V1 `(c` carry one at the message timecode, a `(G` one
 per member at the timecode, an `(M` burst `count` samples `Mms` apart from the
-timecode (section 4). The rule is: **a sample is kept iff its time is strictly
-later than the last kept sample of its accumulator**, one accumulator per
-message family and channel (per group member for G). This is what lets an M
-burst that overlaps the accepted stream contribute only its samples past the
-overlap. The spec applies it in the parse hook (`_accumulate`); the result is
+timecode (section 4), and a V2/V3 `(c` the samples of the group it completes,
+if any, `Mms` apart from the group's V2 timecode (`unknown_regions.md`). The
+rule is: **a sample is kept iff its time is strictly later than the last kept
+sample of its accumulator**, one accumulator per message family and channel
+(per group member for G; V1 and V2/V3 `(c` messages of a channel share one,
+in file order). This is what lets an M burst, or a V2/V3 group, that overlaps
+the accepted stream contribute only its samples past the overlap. The spec applies it in the parse hook (`_accumulate`); the result is
 `ParseResult.streams`, contiguous bytes per channel in `data_size` slots. A
 stream's grammar is `channel_stream(chs, width)`, `GreedyRange(Padded(width,
 codec))`; `channel_values()` decodes every stream with its vectorised form,
@@ -187,8 +193,9 @@ Model ID 822; issue #80, fixture `tests/test_data/issue80`):
 
 **Sample times:** the time of a sample is the one the accumulation rule
 compares, defined in one place (`_samples`): the message timecode for S, V1
-`(c` and every member of a `(G`, and `timecode + k * Mms` for the k-th sample
-of an `(M` burst (section 4). It is an int32 on the logger clock, like the
+`(c` and every member of a `(G`, `timecode + k * Mms` for the k-th sample
+of an `(M` burst (section 4), and `T + j * Mms` for the j-th sample of a
+V2/V3 `(c` group whose V2 has timecode T. It is an int32 on the logger clock, like the
 wire timecode. `_accumulate` stores the time of each kept sample next to its
 bytes: `ParseResult.stream_times[channel]` has one entry per slot of
 `ParseResult.streams[channel]`. `ParseResult.channel_timecodes()` subtracts
@@ -199,10 +206,12 @@ same rule and the same subtraction, with no sort, resample or further dedup
 pass, so the timecodes of a channel fed by one accumulator (every channel of
 every fixture) strictly increase.
 `TestExhaustiveChannelTimecodes` in `test_spec.py` compares every timecode of
-every channel of every fixture against both backends for exact equality.
-Samples of V2/V3 `(c` expansion messages are not in `streams` and so have no
-entry here; their times, and the channel each `channel_field` encodes
-(`expansion_channel_index`), are described in `unknown_regions.md`.
+every channel of every fixture against both backends for exact equality,
+V2/V3 `(c` expansion channels included. How V2/V3 messages form sample
+groups, and the channel each `channel_field` encodes
+(`expansion_channel_index`), are described in `unknown_regions.md`; on the
+issue68 and issue84 fixtures every expansion stream equals AiM's DLL's, time
+and value (`spec/tests/test_c_resolution.py`).
 
 **Special fixups:**
 - Channels named `Calculated_Gear` or `PreCalcGear` use decoder `Q` (uint64)

@@ -2,7 +2,9 @@
 
 Validates that the Cython AND Rust backends decode the three (c)-message
 variants (V1, V2 long, V3 short) emitted by newer AIM loggers. Before the
-fix, the shock-pot and accelerometer channels were silently dropped.
+fix, the shock-pot and accelerometer channels were silently dropped. Their
+sample counts here are the AIM DLL's exactly; every time and value is
+checked against AiM in spec/tests/test_c_resolution.py (issue #196).
 """
 
 from __future__ import annotations
@@ -69,13 +71,9 @@ class TestIssue68XRK(unittest.TestCase):
         self.assertFalse(missing, f"Missing rate channels: {missing}")
 
     def test_shock_pot_sample_counts_match_dll(self) -> None:
-        """Shock pot sample counts should match the AIM DLL within a small
-        tolerance. Exact counts captured once against the DLL; tolerance
-        accounts for the <0.02% residual DLL post-processing offset
-        documented in spec/docs/unknown_regions.md.
+        """Shock pot sample counts equal the AIM DLL's exactly (issue #196;
+        spec/tests/test_c_resolution.py checks every time and value).
         """
-        # Expected counts from the AIM DLL on this fixture (see
-        # tests/reference_dll/wine_full_extract.py). Tolerance: ±50 samples.
         expected = {
             "LR_Shock_Pot": 213385,
             "RR_Shock_Pot": 213385,
@@ -84,14 +82,19 @@ class TestIssue68XRK(unittest.TestCase):
         }
         for name, dll_count in expected.items():
             got = self.log.channels[name].num_rows
-            self.assertLess(
-                abs(got - dll_count),
-                50,
-                f"{name}: got {got} samples, DLL had {dll_count} (delta too large)",
-            )
+            self.assertEqual(got, dll_count, f"{name}: got {got} samples, DLL had {dll_count}")
+
+    def test_first_samples_match_dll(self) -> None:
+        """The first samples' session times and values are the AIM DLL's (issue #196)."""
+        expected = {
+            "VerticalAc": {"timecodes": [3302, 3312], "VerticalAc": [-1.02734375, -1.029296875]},
+            "LR_Shock_Pot": {"timecodes": [3303, 3305], "LR_Shock_Pot": [4.375, 4.52734375]},
+        }
+        for name, first in expected.items():
+            self.assertEqual(self.log.channels[name].slice(0, 2).to_pydict(), first, name)
 
     def test_accel_sample_counts_match_dll(self) -> None:
-        """Accelerometer sample counts (V2-only orphan channels)."""
+        """Accelerometer sample counts (single-field V2 channels), the AIM DLL's."""
         for name in ACCEL_CHANNELS:
             got = self.log.channels[name].num_rows
             self.assertEqual(got, 43472, f"{name}: got {got}, expected 43472")
