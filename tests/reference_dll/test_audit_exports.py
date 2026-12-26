@@ -140,7 +140,7 @@ def test_2026_src_controls(audit_root):
     if not manifest.exists():
         pytest.skip("generate and capture --src-controls for this check")
     rows = [json.loads(line) for line in manifest.read_text().splitlines()]
-    assert len({row["id"] for row in rows}) == len(rows) == 27
+    assert len({row["id"] for row in rows}) == len(rows) == 30
     for entry in rows:
         key = entry["id"]
         status = json.loads((audit_root / "dll" / (key + ".json")).read_text())

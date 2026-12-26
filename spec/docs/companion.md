@@ -201,7 +201,8 @@ every fixture) strictly increase.
 `TestExhaustiveChannelTimecodes` in `test_spec.py` compares every timecode of
 every channel of every fixture against both backends for exact equality.
 Samples of V2/V3 `(c` expansion messages are not in `streams` and so have no
-entry here; their times are described in `unknown_regions.md`.
+entry here; their times, and the channel each `channel_field` encodes
+(`expansion_channel_index`), are described in `unknown_regions.md`.
 
 **Special fixups:**
 - Channels named `Calculated_Gear` or `PreCalcGear` use decoder `Q` (uint64)
