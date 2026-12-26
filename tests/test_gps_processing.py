@@ -164,6 +164,14 @@ class TestChannels:
         assert _col(t, "GPS_InlineAcc")[1] == 0 and _col(t, "GPS_Yaw_Rate")[1] == 0
 
 
+@pytest.mark.parametrize("gnfi, valid", [(1038, True), (1080, False)])
+def test_mixed_clock_corroboration(gnfi, valid):
+    data = gps_synth.controls()["mixed"]
+    tables, _ = _process(data, gnfi_data=gnfi_records([gnfi]))
+    assert np.isfinite(_col(tables, "GPS Latitude")[1]) == valid
+    assert np.isnan(_col(tables, "GPS Speed")[1])
+
+
 class TestNoFixRecords:
     """A record written before the receiver has a fix (all-zero ECEF
     position, gpsFix 0, numSV 0) is position unknown: NaN latitude,
