@@ -1,8 +1,6 @@
-//! GPS processing: decode NAV-SOL messages, compute derived channels.
-//!
-//! Decodes 56-byte GPS NAV-SOL records into 14 GPS channels. The wire
-//! layout is `GPSPayload` in `spec/xrk_format.py`; the derived channels are
-//! specified in `spec/docs/companion.md` section 5.
+//! GPS processing for 56-byte NAV-SOL and partial NAV-PVT records.
+//! See GPSPayload and MixedGPSPayload in `spec/xrk_format.py` and
+//! `spec/docs/companion.md` section 5 for the 14 derived channels.
 
 use std::f64::consts::PI;
 
@@ -143,175 +141,99 @@ pub const GPS_CHANNEL_DEFS: &[GpsChannelDef] = &[
     },
 ];
 
-/// Decode GPS NAV-SOL messages into 14 GPS channels.
-///
-/// Each GPS message is 56 bytes:
-///   - Bytes 0-3: AIM logger timecode (int32)
-///   - Bytes 4-55: u-blox NAV-SOL payload (52 bytes)
+/// Decode 56-byte GPS records (NAV-SOL or a partial NAV-PVT) into 14 channels.
 pub fn decode_gps(
     gps_data: &[u8],
     time_offset: i64,
 ) -> Result<Option<GpsDecodeResult>, crate::Error> {
+    decode_with_clock(gps_data, time_offset, &[])
+}
+
+pub(crate) fn decode_with_clock(
+    gps_data: &[u8],
+    time_offset: i64,
+    gnfi: &[i64],
+) -> Result<Option<GpsDecodeResult>, crate::Error> {
     if gps_data.is_empty() {
         return Ok(None);
     }
-    if !gps_data.len().is_multiple_of(56) {
+    let (rows, tail) = gps_data.as_chunks::<56>();
+    if !tail.is_empty() {
         return Err(crate::Error::InvalidData(format!(
             "GPS data length {} is not a multiple of 56",
             gps_data.len()
         )));
     }
 
-    let n = gps_data.len() / 56;
-
-    // Extract raw fields from 56-byte records
-    let mut raw_timecodes = Vec::with_capacity(n);
-    let mut itow_ms = Vec::with_capacity(n);
-    let mut week_raw = Vec::with_capacity(n);
-    let mut ecef_x_cm = Vec::with_capacity(n);
-    let mut ecef_y_cm = Vec::with_capacity(n);
-    let mut ecef_z_cm = Vec::with_capacity(n);
-    let mut posacc_cm = Vec::with_capacity(n);
-    let mut ecef_dx_cms = Vec::with_capacity(n);
-    let mut ecef_dy_cms = Vec::with_capacity(n);
-    let mut ecef_dz_cms = Vec::with_capacity(n);
-    let mut velacc_cms = Vec::with_capacity(n);
-    let mut gps_fix_raw = Vec::with_capacity(n);
-    let mut pdop_raw = Vec::with_capacity(n);
-    let mut nsat_raw = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let off = i * 56;
-        raw_timecodes.push(i32::from_le_bytes([
-            gps_data[off],
-            gps_data[off + 1],
-            gps_data[off + 2],
-            gps_data[off + 3],
-        ]));
-        itow_ms.push(u32::from_le_bytes([
-            gps_data[off + 4],
-            gps_data[off + 5],
-            gps_data[off + 6],
-            gps_data[off + 7],
-        ]));
-        week_raw.push(u16::from_le_bytes([gps_data[off + 12], gps_data[off + 13]]));
-        ecef_x_cm.push(i32::from_le_bytes([
-            gps_data[off + 16],
-            gps_data[off + 17],
-            gps_data[off + 18],
-            gps_data[off + 19],
-        ]));
-        ecef_y_cm.push(i32::from_le_bytes([
-            gps_data[off + 20],
-            gps_data[off + 21],
-            gps_data[off + 22],
-            gps_data[off + 23],
-        ]));
-        ecef_z_cm.push(i32::from_le_bytes([
-            gps_data[off + 24],
-            gps_data[off + 25],
-            gps_data[off + 26],
-            gps_data[off + 27],
-        ]));
-        posacc_cm.push(u32::from_le_bytes([
-            gps_data[off + 28],
-            gps_data[off + 29],
-            gps_data[off + 30],
-            gps_data[off + 31],
-        ]));
-        ecef_dx_cms.push(i32::from_le_bytes([
-            gps_data[off + 32],
-            gps_data[off + 33],
-            gps_data[off + 34],
-            gps_data[off + 35],
-        ]));
-        ecef_dy_cms.push(i32::from_le_bytes([
-            gps_data[off + 36],
-            gps_data[off + 37],
-            gps_data[off + 38],
-            gps_data[off + 39],
-        ]));
-        ecef_dz_cms.push(i32::from_le_bytes([
-            gps_data[off + 40],
-            gps_data[off + 41],
-            gps_data[off + 42],
-            gps_data[off + 43],
-        ]));
-        velacc_cms.push(u32::from_le_bytes([
-            gps_data[off + 44],
-            gps_data[off + 45],
-            gps_data[off + 46],
-            gps_data[off + 47],
-        ]));
-        gps_fix_raw.push(gps_data[off + 14]);
-        pdop_raw.push(u16::from_le_bytes([gps_data[off + 48], gps_data[off + 49]]));
-        nsat_raw.push(gps_data[off + 51]);
-    }
-
+    let n = rows.len();
+    let mut raw_timecodes: Vec<i32> = rows.iter().map(|row| word(row, 0)).collect();
     // Fix timecodes for old MXP firmware (upper 16-bit corruption)
     fix_timecodes(&mut raw_timecodes);
 
     // Apply time offset
-    let timecodes: Vec<i64> = raw_timecodes
+    let mut timecodes: Vec<i64> = raw_timecodes
         .iter()
         .map(|&tc| tc as i64 - time_offset)
         .collect();
 
-    // ECEF to LLA conversion (Vermeille 2003)
-    let mut latitude = Vec::with_capacity(n);
-    let mut longitude = Vec::with_capacity(n);
-    let mut altitude = Vec::with_capacity(n);
-    for i in 0..n {
-        // A record written before the receiver has a fix carries an all-zero
-        // ECEF position. Through ecef2lla that is latitude 0, longitude 0 (a
-        // real place in the Gulf of Guinea) and a division by zero for the
-        // altitude; report the position as unknown instead. The record is
-        // kept: its timecode still anchors the GPS timebase, and speed, fix
-        // type and satellite count decode as written. The heading-derived
-        // channels (yaw rate, lateral acceleration) are NaN for this record
-        // and the next, being differences. See companion.md section 5
-        // ("No-fix records").
-        if ecef_x_cm[i] == 0 && ecef_y_cm[i] == 0 && ecef_z_cm[i] == 0 {
-            latitude.push(f64::NAN);
-            longitude.push(f64::NAN);
-            altitude.push(f64::NAN);
+    let mut latitude = vec![f64::NAN; n];
+    let mut longitude = vec![f64::NAN; n];
+    let mut altitude = vec![f64::NAN; n];
+    let mut speed = vec![f64::NAN; n];
+    let mut heading_deg = vec![f64::NAN; n];
+    let mut itow = vec![f64::NAN; n];
+    let mut satellites = vec![f32::NAN; n];
+    let mut fix = vec![f32::NAN; n];
+    let mut pdop = vec![f32::NAN; n];
+    let mut position_accuracy = vec![f32::NAN; n];
+    let mut velocity_accuracy = vec![f32::NAN; n];
+    let mut week = vec![f32::NAN; n];
+
+    for (i, row) in rows.iter().enumerate() {
+        // #125: repeated logger word, second timecode and 48 bytes of NAV-PVT.
+        // Only reinterpret a duplicate if iTOW cannot be NAV-SOL fTOW (±500000 ns).
+        let week_or_year = u16::from_le_bytes([row[12], row[13]]);
+        if i > 0
+            && i + 1 < n
+            && raw_timecodes[i - 1] == raw_timecodes[i]
+            && raw_timecodes[i + 1].checked_sub(raw_timecodes[i]) == Some(80)
+            && word(row, 0).checked_add(40) == Some(word(row, 4))
+            && (2000..=2099).contains(&week_or_year)
+            && word(row, 8).unsigned_abs() > 500_000
+        {
+            let t = timecodes[i] + 40;
+            if let Some((lat, lon, alt, tow)) =
+                check_mixed(&rows[i - 1..=i + 1], week_or_year, t, gnfi)
+            {
+                timecodes[i] = t;
+                (latitude[i], longitude[i], altitude[i], itow[i]) = (lat, lon, alt, tow);
+                fix[i] = row[28] as f32;
+                satellites[i] = row[31] as f32;
+            }
+            // Missing speed and heading propagate through this and the next difference.
             continue;
         }
-        let (lat, lon, alt) = gps_utils::ecef2lla_vermeille2003(
-            ecef_x_cm[i] as f64 / 100.0,
-            ecef_y_cm[i] as f64 / 100.0,
-            ecef_z_cm[i] as f64 / 100.0,
-        );
-        latitude.push(lat);
-        longitude.push(lon);
-        altitude.push(alt);
+
+        // NAV-SOL
+        itow[i] = word(row, 4) as u32 as f64;
+        week[i] = week_or_year as f32;
+        fix[i] = row[14] as f32;
+        satellites[i] = row[51] as f32;
+        pdop[i] = u16::from_le_bytes([row[48], row[49]]) as f32 / 100.0;
+        position_accuracy[i] = word(row, 28) as u32 as f32 / 100.0;
+        velocity_accuracy[i] = word(row, 44) as u32 as f32 / 100.0;
+
+        let (lat, lon, alt) = nav_sol_position(row);
+        (latitude[i], longitude[i], altitude[i]) = (lat, lon, alt);
+
+        let vx = word(row, 32) as f64;
+        let vy = word(row, 36) as f64;
+        let vz = word(row, 40) as f64;
+        speed[i] = (vx * vx + vy * vy + vz * vz).sqrt() / 100.0;
+        let (v_east, v_north) =
+            gps_utils::ecef_velocity_to_enu(vx, vy, vz, lat * (PI / 180.0), lon * (PI / 180.0));
+        heading_deg[i] = v_east.atan2(v_north) * (180.0 / PI);
     }
-
-    // GPS Speed = sqrt(Vx² + Vy² + Vz²) / 100.0 (m/s)
-    let speed: Vec<f64> = (0..n)
-        .map(|i| {
-            let vx = ecef_dx_cms[i] as f64;
-            let vy = ecef_dy_cms[i] as f64;
-            let vz = ecef_dz_cms[i] as f64;
-            (vx * vx + vy * vy + vz * vz).sqrt() / 100.0
-        })
-        .collect();
-
-    // Heading from ECEF velocity using ENU transformation
-    let heading_deg: Vec<f64> = (0..n)
-        .map(|i| {
-            let lat_rad = latitude[i] * (PI / 180.0);
-            let lon_rad = longitude[i] * (PI / 180.0);
-            let (v_east, v_north) = gps_utils::ecef_velocity_to_enu(
-                ecef_dx_cms[i] as f64,
-                ecef_dy_cms[i] as f64,
-                ecef_dz_cms[i] as f64,
-                lat_rad,
-                lon_rad,
-            );
-            v_east.atan2(v_north) * (180.0 / PI)
-        })
-        .collect();
 
     // Time deltas (seconds), with zero-protection
     // dt_sec = diff(timecodes_raw) / 1000.0; where dt <= 0 → inf
@@ -356,16 +278,6 @@ pub fn decode_gps(
     let lateral_acc: Vec<f32> = (0..n)
         .map(|i| (((speed[i] * yaw_rate_f64[i]) * (PI / 180.0)) / 9.81) as f32)
         .collect();
-
-    // Float32 channels from NAV-SOL raw fields
-    let satellites: Vec<f32> = nsat_raw.iter().map(|&v| v as f32).collect();
-    let fix: Vec<f32> = gps_fix_raw.iter().map(|&v| v as f32).collect();
-    let pdop: Vec<f32> = pdop_raw.iter().map(|&v| v as f32 / 100.0).collect();
-    let position_accuracy: Vec<f32> = posacc_cm.iter().map(|&v| v as f32 / 100.0).collect();
-    let velocity_accuracy: Vec<f32> = velacc_cms.iter().map(|&v| v as f32 / 100.0).collect();
-
-    let itow: Vec<f64> = itow_ms.iter().map(|&v| v as f64).collect();
-    let week: Vec<f32> = week_raw.iter().map(|&v| v as f32).collect();
 
     Ok(Some(GpsDecodeResult {
         timecodes,
@@ -415,6 +327,56 @@ pub fn fix_timecodes(timecodes: &mut [i32]) {
         let delta = (((timecodes[i].wrapping_sub(timecodes[i - 1])) & 0xFFFF) ^ 0x8000) - 0x8000;
         timecodes[i] = timecodes[i - 1].wrapping_add(delta);
     }
+}
+
+fn word(row: &[u8; 56], offset: usize) -> i32 {
+    i32::from_le_bytes(row[offset..offset + 4].try_into().unwrap())
+}
+
+fn nav_sol_position(row: &[u8; 56]) -> (f64, f64, f64) {
+    let x = word(row, 16);
+    let y = word(row, 20);
+    let z = word(row, 24);
+    // Before a fix, all-zero ECEF means unknown position (companion.md section 5).
+    if (x, y, z) == (0, 0, 0) {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    gps_utils::ecef2lla_vermeille2003(x as f64 / 100.0, y as f64 / 100.0, z as f64 / 100.0)
+}
+
+fn check_mixed(rows: &[[u8; 56]], year: u16, t: i64, gnfi: &[i64]) -> Option<(f64, f64, f64, f64)> {
+    let row = &rows[1];
+    let tow = word(row, 8) as f64;
+    let lat = word(row, 36) as f64 / 1e7;
+    let lon = word(row, 32) as f64 / 1e7;
+    let alt = word(row, 40) as f64 / 1000.0;
+    let days = match row[14] {
+        2 => 28 + u8::from(year.is_multiple_of(4)),
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => 0,
+    };
+    let valid_date = (1..=days).contains(&row[15])
+        && matches!(row[16..19], [0..=23, 0..=59, 0..=59])
+        && row[19] & 7 == 7;
+    let valid_fix = matches!(row[28..32], [3, flags, _, 1..=64] if flags & 1 == 1)
+        && lat.abs() <= 90.0
+        && lon.abs() <= 180.0
+        && (1..=100_000).contains(&word(row, 48))
+        && (1..=100_000).contains(&word(row, 52));
+    let clocks_match = (gnfi.is_empty() || gnfi.iter().any(|g| g.abs_diff(t) <= 2))
+        && word(&rows[0], 4) as u32 as f64 + 40.0 == tow
+        && word(&rows[2], 4) as u32 as f64 - 40.0 == tow
+        && rows[0][12..14] == rows[2][12..14];
+    let nearby = |neighbor: &[u8; 56]| {
+        let (nlat, nlon, nalt) = nav_sol_position(neighbor);
+        neighbor[14] == 3
+            && (nlat - lat).abs() < 0.0001
+            && (nlon - lon).abs() < 0.0001
+            && (nalt - alt).abs() < 10.0
+    };
+    (valid_date && valid_fix && clocks_match && nearby(&rows[0]) && nearby(&rows[2]))
+        .then_some((lat, lon, alt, tow))
 }
 
 impl GpsDecodeResult {

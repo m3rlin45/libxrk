@@ -32,6 +32,7 @@ from spec.xrk_format import (
     GMessageCompiled,
     MMessageCompiled,
     ParseResult,
+    parse_xrk_bytes,
     SMessageCompiled,
 )
 from spec.tests.conftest import (
@@ -43,9 +44,10 @@ from spec.tests.conftest import (
     _dll_available,
     _dll_extract,
 )
-from tests import xrk_patch
+from spec.tests.synthetic_cases import control_xrk
+from tests import gps_synth, xrk_patch
 from libxrk._aim_xrk_rs import process_gps
-from libxrk import GPS_CHANNEL_NAMES
+from libxrk import GPS_CHANNEL_NAMES, _aim_xrk_cy
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +343,52 @@ class TestGPSCrossValidation:
         assert set(channels) == set(GPS_CHANNEL_NAMES)
         for name in GPS_CHANNEL_NAMES:
             _assert_tables_identical(channels[name], log.channels[name], name)
+
+    @pytest.mark.parametrize("name, data", gps_synth.controls().items())
+    def test_recovery_controls(self, name, data, backend):
+        raw = control_xrk(data, b"GPS1")
+        parsed = parse_xrk_bytes(raw)
+        assert parsed.gps_data() == _aim_xrk_cy._decode_sequence(raw).gps_data == data
+        tables, laps = _run_gps_pipeline(parsed)
+        log = _BACKENDS[backend](raw)
+        assert log.laps.to_pylist() == laps == []
+        for key, table in tables.items():
+            _assert_tables_identical(log.channels[key], table, key)
+
+        def values(key):
+            return tables[key][key].to_numpy()
+
+        fields = parsed.get_gps_samples()
+        times = [r["timecode"] - parsed.time_offset() for r in fields]
+        if name == "mixed":
+            times[1] += 40
+        np.testing.assert_array_equal(tables["GPS Speed"]["timecodes"], times)
+        for i, row in enumerate(fields):
+            if i != 1 or name not in ("mixed", "no_fix", "ambiguous"):
+                velocity = [row["ecefV" + axis] for axis in "XYZ"]
+                assert values("GPS Speed")[i] == pytest.approx(math.hypot(*velocity) / 100)
+                assert values("GPS_ITOW")[i] == row["iTOW"]
+                assert values("GPS_Week")[i] == row["week"]
+                assert values("GPS_Satellites")[i] == row["numSV"]
+                continue
+            for key in (
+                "GPS Speed",
+                "GPS_pDOP",
+                "GPS_Week",
+                "GPS_Velocity_Accuracy",
+                "GPS_Position_Accuracy",
+            ):
+                assert np.isnan(values(key)[i])
+            for key in ("GPS_InlineAcc", "GPS_LateralAcc", "GPS_Yaw_Rate"):
+                assert np.isnan(values(key)[i:]).all()
+            if name == "mixed":
+                assert values("GPS Latitude")[i] == -30
+                assert values("GPS Longitude")[i] == 60
+                assert values("GPS Altitude")[i] == 100
+                assert values("GPS_ITOW")[i] == 3618040
+                assert values("GPS_Satellites")[i] == 14
+            else:
+                assert np.isnan(values("GPS Latitude")[i])
 
     def test_gps_count(self, parsed_and_backend):
         """GPS message count should match Cython channel row count."""

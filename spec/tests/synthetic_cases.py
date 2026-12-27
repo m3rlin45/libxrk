@@ -751,6 +751,18 @@ def inputs() -> dict[str, bytes]:
     }
 
 
+def control_xrk(data: bytes, token: bytes = b"GPS") -> bytes:
+    """Wrap synthetic observations with the public sample's logger source."""
+    size = gps_synth.GPS_RECORD_SIZE
+    return (
+        config(channel(0, "Test", 4, 2))
+        + OFFICIAL.read_bytes()[5192:5340]
+        + sample(1000, 0, bytes(2))
+        + b"".join(header(token, data[i : i + size]) for i in range(0, len(data), size))
+        + sample(1200, 0, bytes(2))
+    )
+
+
 def src_controls() -> dict[str, bytes]:
     """Insert the official logger source frame after the first configuration only."""
     source = OFFICIAL.read_bytes()[5192:5340]
@@ -777,11 +789,15 @@ def src_controls() -> dict[str, bytes]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path)
+    parser.add_argument("--gps-controls", action="store_true", help="emit GPS DLL controls")
     parser.add_argument("--src-controls", action="store_true", help="emit only SRC controls")
     args = parser.parse_args()
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    cases = src_controls() if args.src_controls else inputs()
+    if args.gps_controls:
+        cases = {f"{name}.xrk": control_xrk(data) for name, data in gps_synth.controls().items()}
+    else:
+        cases = src_controls() if args.src_controls else inputs()
     for name, raw in cases.items():
         filename = Path(name)
         case_id = f"syn-{filename.stem}-{filename.suffix[1:]}"

@@ -2731,6 +2731,21 @@ mod tests {
     // ── Header message parsing ─────────────────────────────────────────
 
     #[test]
+    fn gps_inputs_keep_duplicate_logger_words_in_source_order() {
+        let a = [0u8; 56];
+        let mut b = a;
+        b[4] = 40;
+        let frames = [
+            make_header_frame("GPS", 1, &a),
+            make_header_frame("GPS1", 1, &b),
+        ];
+        assert_eq!(
+            parse_xrk(&frames.concat(), None).unwrap().gps_data,
+            [a, b].concat()
+        );
+    }
+
+    #[test]
     fn test_header_message_stored() {
         let lap_payload = make_lap_payload(0, 1, 60000, 60000);
         let lap_frame = make_header_frame("LAP", 0, &lap_payload);
