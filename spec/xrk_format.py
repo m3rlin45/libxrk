@@ -538,6 +538,60 @@ GPSPayload = Struct(
 )
 
 
+# Candidate only (#125). The duplicate logger word alone cannot identify this
+# layout. The NAV-PVT prefix ends here at offset 48, before the first velocity component.
+MixedGPSPayload = Struct(
+    "timecode" / Int32sl,
+    "embedded_ms" / Int32sl,
+    "iTOW" / Int32ul,
+    "year" / Int16ul,
+    "month" / Int8ul,
+    "day" / Int8ul,
+    "hour" / Int8ul,
+    "minute" / Int8ul,
+    "second" / Int8ul,
+    "valid" / Int8ul,
+    "tAcc" / Int32ul,  # ns
+    "nano" / Int32sl,
+    "fixType" / Int8ul,
+    "flags" / Int8ul,
+    "flags2" / Int8ul,
+    "numSV" / Int8ul,
+    "lon" / Int32sl,  # 1e-7 degrees
+    "lat" / Int32sl,
+    "height" / Int32sl,  # ellipsoid, mm
+    "hMSL" / Int32sl,  # mm
+    "hAcc" / Int32ul,  # mm
+    "vAcc" / Int32ul,  # mm
+)
+
+
+def _mixed_fix(a, p, c, gnfi):
+    """Conservative #125 reference interpretation between two NAV-SOL fixes."""
+    from datetime import datetime
+
+    try:
+        datetime(p.year, p.month, p.day, p.hour, p.minute, p.second)
+    except ValueError:
+        return False
+    return (
+        a.gpsFix == c.gpsFix == p.fixType == 3
+        and p.iTOW > 500000  # incompatible with NAV-SOL fTOW in ns
+        and a.week == c.week
+        and p.embedded_ms == a.timecode + 40
+        and (not gnfi or any(abs(g.timecode - p.embedded_ms) <= 2 for g in gnfi))
+        and a.iTOW + 40 == p.iTOW == c.iTOW - 40
+        and 2000 <= p.year <= 2099
+        and p.valid & 7 == 7
+        and p.flags & 1
+        and 1 <= p.numSV <= 64
+        and abs(p.lon) <= 1800000000
+        and abs(p.lat) <= 900000000
+        and 0 < p.hAcc <= 100000
+        and 0 < p.vAcc <= 100000
+    )
+
+
 # GNFI — Logger Internal Clock (32 bytes)
 # Reference: _aim_xrk_cy.pyx:1012-1035
 GNFIPayload = Struct(
@@ -1804,7 +1858,14 @@ class ParseResult:
 
     def get_gps_samples(self):
         """Return parsed GPS samples as list of Containers."""
-        return [p for raw in self.gps_payloads if (p := _parse_payload(GPSPayload, raw))]
+        rows = [_parse_payload(GPSPayload, raw) for raw in self.gps_payloads]
+        for i in range(1, len(rows) - 1):
+            a, b, c = rows[i - 1 : i + 2]
+            if a and b and c and a.timecode == b.timecode and c.timecode == a.timecode + 80:
+                candidate = MixedGPSPayload.parse(self.gps_payloads[i])
+                if _mixed_fix(a, candidate, c, self.get_gnfi_samples()):
+                    rows[i] = candidate
+        return [row for row in rows if row is not None]
 
     def get_gnfi_samples(self):
         """Return parsed GNFI samples as list of Containers."""
